@@ -1,0 +1,5 @@
+{
+  "_comment": "QuickLaunch 暂不启用自动真源漂移映射；核心真源是 Rust 源码与 Cargo.toml。后续需要时再配置 co_change / patterns，避免在无 CI 的本地门禁里制造噪声。",
+  "code": [],
+  "knowledge": []
+}

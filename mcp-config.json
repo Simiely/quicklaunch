@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "quicklaunch": {
+      "command": "quicklaunch",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}

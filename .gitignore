@@ -1,0 +1,36 @@
+# 系统与编辑器
+.obsidian/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python / repo-kit
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+repo-kit.sarif
+
+# Rust 构建产物
+/target/
+**/*.rs.bk
+*.pdb
+
+# QuickLaunch 便携运行时数据（绝不入库）
+/config.toml
+/catalog.json
+/urls.json
+/icons/
+/preview.html
+/reload.signal
+*.exe
+*.bak
+*.prev
+download.zip
+*.log
+
+# 临时目录
+_site/
+dist/
+coverage/
+.env

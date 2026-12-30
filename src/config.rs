@@ -1,0 +1,441 @@
+//! 配置外置：热键、扫描路径、检索上限等纯文本配置，不硬编码进逻辑（配置外置原则）。
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// 便携数据目录：配置文件、catalog、urls、icons 等统一存放在 quicklaunch.exe 所在目录。
+pub fn data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.to_path_buf();
+            }
+        }
+        PathBuf::from(".")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("./data")
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct HotkeyConfig {
+    /// 修饰键：Alt / Ctrl / Shift / Win。
+    pub modifiers: Vec<String>,
+    /// 主键，如 "Space"、"K"。
+    pub key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct ScanConfig {
+    pub start_menu: bool,
+    pub desktop: bool,
+    /// 用户手动添加的文件夹（递归扫描其中的快捷方式 / 程序）。
+    pub extra_folders: Vec<String>,
+    /// 网址条目的本地数据文件路径（相对配置目录）。
+    pub url_file: String,
+}
+
+/// 本地文件检索后端：自动（优先 Everything，失败回退 Arke）/ 仅 Everything / 仅 Arke。
+/// 默认使用 Arke（用户确认 Arke 在本机检索体验更好）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileBackend {
+    Auto,
+    Everything,
+    Arke,
+}
+
+impl Default for FileBackend {
+    fn default() -> Self {
+        Self::Arke
+    }
+}
+
+impl FileBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Everything => "everything",
+            Self::Arke => "arke",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "everything" | "everything1.5a" | "everything_1.5a" => Some(Self::Everything),
+            "arke" => Some(Self::Arke),
+            _ => None,
+        }
+    }
+}
+
+/// 本地文件检索结果的排序方式。
+/// 默认保持相关度排序；其余排序在统一召回池中去重、筛选后再排序并截断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSort {
+    /// 相关度（默认，保持统一打分排序）。
+    #[default]
+    Relevance,
+    /// 名称升序（A→Z）。
+    Name,
+    /// 修改日期，最新优先。
+    #[serde(alias = "date_modified", alias = "modified_date", alias = "mtime")]
+    Modified,
+    /// 创建日期，最新优先。
+    #[serde(alias = "date_created", alias = "created_date", alias = "ctime", alias = "birthtime")]
+    Created,
+    /// 文件大小，最大优先。
+    Size,
+}
+
+impl FileSort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Relevance => "relevance",
+            Self::Name => "name",
+            Self::Modified => "modified",
+            Self::Created => "created",
+            Self::Size => "size",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "relevance" | "default" | "" => Some(Self::Relevance),
+            "name" => Some(Self::Name),
+            "modified" | "date_modified" | "modified_date" | "mtime" => Some(Self::Modified),
+            "created" | "date_created" | "created_date" | "ctime" | "birthtime" => {
+                Some(Self::Created)
+            }
+            "size" => Some(Self::Size),
+            _ => None,
+        }
+    }
+}
+
+/// 最大结果数允许范围：1–1000（Arke 单次 IPC 查询上限为 1000）。
+/// 配置加载时统一收敛到该范围，避免手工改大后后端池上限出现非法 clamp。
+pub const MAX_RESULTS_LIMIT: usize = 1000;
+pub const DEFAULT_MAX_RESULTS: usize = 30;
+
+pub fn clamp_max_results(value: usize) -> usize {
+    value.clamp(1, MAX_RESULTS_LIMIT)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub max_results: usize,
+    /// 本地文件检索后端。默认 Arke；可选 auto（优先 Everything，失败回退 Arke）/ everything。
+    pub file_backend: FileBackend,
+    /// Everything.exe 路径；留空则自动查找默认安装目录（含 Everything 1.5a）。
+    pub everything_path: String,
+    /// arke.exe 路径；留空则自动查找默认安装目录（%LOCALAPPDATA%\\Programs\\Arke）。
+    pub arke_path: String,
+    /// 启动器启动时是否用 `arke.exe --background` 在后台拉起 Arke（不弹窗口）。
+    pub auto_start_arke: bool,
+    /// 本地文件搜索时若 Everything 未运行，是否自动用 `-startup` 在后台拉起。
+    pub auto_start_everything: bool,
+    /// 本地文件结果排序方式；默认相关度。
+    #[serde(default)]
+    pub file_sort: FileSort,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            max_results: DEFAULT_MAX_RESULTS,
+            file_backend: FileBackend::Arke,
+            everything_path: String::new(),
+            arke_path: String::new(),
+            auto_start_arke: true,
+            auto_start_everything: false,
+            file_sort: FileSort::Relevance,
+        }
+    }
+}
+
+/// 窗口模糊效果：默认无玻璃（纯深色），可选旧版亚克力模糊。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassMode {
+    /// 默认：不透明纯深色。
+    #[default]
+    #[serde(alias = "solid")]
+    None,
+    /// 旧版亚克力模糊（SetWindowCompositionAttribute，ACCENT_ENABLE_ACRYLICBLURBEHIND）。
+    /// 旧配置里曾出现过的其它模糊方案名统一归一为旧版亚克力。
+    #[serde(
+        alias = "legacy_acrylic",
+        alias = "acrylic",
+        alias = "acrylic_sca",
+        alias = "blur",
+        alias = "mica",
+        alias = "mica_alt"
+    )]
+    LegacyAcrylic,
+}
+
+/// 窗口外观设置：只保留模糊效果开关，不再提供透明度调节。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub glass: GlassMode,
+}
+
+/// 界面显示选项。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// 结果列表是否显示详情第二行（路径/网址 + 标签/备注）。可随时在设置中关闭。
+    pub show_details: bool,
+    /// 是否在右侧显示详情/预览面板（应用/网址详情 + 本地文件预览）。可用 Ctrl+D 临时切换显示/隐藏。
+    pub show_preview: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            show_details: true,
+            show_preview: true,
+        }
+    }
+}
+
+/// Agent 接入总开关：关闭后 `quicklaunch mcp` 拒绝所有请求。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub enabled: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Config {
+    #[allow(dead_code)]
+    pub hotkey: HotkeyConfig,
+    pub scan: ScanConfig,
+    pub search: SearchConfig,
+    /// 窗口模糊效果；旧配置没有 [appearance] 段时默认无玻璃（纯深色）。
+    #[serde(default)]
+    pub appearance: AppearanceConfig,
+    /// 界面显示选项（详情行等）；旧配置没有 [ui] 段时默认显示详情。
+    #[serde(default)]
+    pub ui: UiConfig,
+    /// 旧版 config.toml 没有 [agent] 段时默认开启，保持兼容。
+    #[serde(default)]
+    pub agent: AgentConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: HotkeyConfig {
+                // 设计热键为 Win+Alt+Space；若该组合被系统或其它程序注册（RegisterHotKey 返回 1409），
+                // 启动器会自动退回 WH_KEYBOARD_LL 低层钩子截获同一组合。
+                modifiers: vec!["Win".to_string(), "Alt".to_string()],
+                key: "Space".to_string(),
+            },
+            scan: ScanConfig {
+                start_menu: true,
+                desktop: true,
+                extra_folders: Vec::new(),
+                url_file: "urls.json".to_string(),
+            },
+            search: SearchConfig::default(),
+            appearance: AppearanceConfig::default(),
+            ui: UiConfig::default(),
+            agent: AgentConfig { enabled: true },
+        }
+    }
+}
+
+impl Config {
+    /// 从 TOML 文件加载；文件缺失或解析失败时返回错误，不静默回退吞掉配置问题。
+    pub fn load(path: &PathBuf) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("读取配置失败 {path:?}: {e}"))?;
+        let cfg: Config = toml::from_str(&text).map_err(|e| format!("解析配置失败: {e}"))?;
+        let mut cfg = cfg;
+        cfg.search.max_results = clamp_max_results(cfg.search.max_results);
+        Ok(cfg)
+    }
+
+    /// 写回 config.toml（先写临时文件再替换，保证原子性）。
+    pub fn save(&self, path: &PathBuf) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写入临时文件失败: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("替换配置文件失败: {e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_results_clamp_allows_up_to_1000() {
+        assert_eq!(clamp_max_results(0), 1);
+        assert_eq!(clamp_max_results(30), 30);
+        assert_eq!(clamp_max_results(200), 200);
+        assert_eq!(clamp_max_results(500), 500);
+        assert_eq!(clamp_max_results(MAX_RESULTS_LIMIT), MAX_RESULTS_LIMIT);
+        assert_eq!(clamp_max_results(5000), MAX_RESULTS_LIMIT);
+    }
+
+    #[test]
+    fn old_config_without_agent_section_defaults_enabled() {
+        let old = r#"
+[hotkey]
+modifiers = ["Win", "Alt"]
+key = "Space"
+
+[scan]
+start_menu = true
+desktop = true
+extra_folders = []
+url_file = "urls.json"
+
+[search]
+max_results = 30
+"#;
+        let cfg: Config = toml::from_str(old).expect("old config should parse");
+        assert!(cfg.agent.enabled);
+        assert!(cfg.ui.show_details);
+        // 旧配置没有本地检索后端字段：默认使用 Arke 并自动后台启动 Arke；Everything 自动启动默认关闭。
+        assert_eq!(cfg.search.file_backend, FileBackend::Arke);
+        assert!(cfg.search.auto_start_arke);
+        assert!(!cfg.search.auto_start_everything);
+        assert!(cfg.ui.show_preview);
+        assert!(cfg.search.everything_path.is_empty());
+        assert!(cfg.search.arke_path.is_empty());
+        assert_eq!(cfg.search.file_sort, FileSort::Relevance);
+    }
+
+    #[test]
+    fn file_sort_roundtrips_and_parses_aliases() {
+        for sort in [
+            FileSort::Relevance,
+            FileSort::Name,
+            FileSort::Modified,
+            FileSort::Created,
+            FileSort::Size,
+        ] {
+            let mut cfg = Config::default();
+            cfg.search.file_sort = sort;
+            let text = toml::to_string_pretty(&cfg).expect("serialize");
+            assert!(text.contains(&format!("file_sort = \"{}\"", sort.as_str())));
+            let back: Config = toml::from_str(&text).expect("parse");
+            assert_eq!(back.search.file_sort, sort);
+            assert_eq!(FileSort::parse(sort.as_str()), Some(sort));
+        }
+        assert_eq!(FileSort::parse("mtime"), Some(FileSort::Modified));
+        assert_eq!(FileSort::parse("date_created"), Some(FileSort::Created));
+        assert_eq!(FileSort::parse("unknown"), None);
+    }
+
+    #[test]
+    fn old_appearance_section_keeps_blur_but_drops_transparency() {
+        let old = r#"
+[hotkey]
+modifiers = ["Win", "Alt"]
+key = "Space"
+
+[scan]
+start_menu = true
+desktop = true
+extra_folders = []
+url_file = "urls.json"
+
+[search]
+max_results = 30
+
+[appearance]
+glass = "legacy_acrylic"
+transparency = 96
+
+[agent]
+enabled = true
+"#;
+        let cfg: Config = toml::from_str(old).expect("old config with appearance should parse");
+        assert_eq!(cfg.appearance.glass, GlassMode::LegacyAcrylic);
+        assert!(cfg.ui.show_details);
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(text.contains("[appearance]"));
+        assert!(text.contains("glass = \"legacy_acrylic\""));
+        assert!(!text.contains("transparency"));
+        assert!(text.contains("[ui]"));
+        assert!(text.contains("show_details = true"));
+
+        let mut cfg_plain = Config::default();
+        assert_eq!(cfg_plain.appearance.glass, GlassMode::None);
+        cfg_plain.appearance.glass = GlassMode::LegacyAcrylic;
+        let text = toml::to_string_pretty(&cfg_plain).expect("serialize");
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert_eq!(back.appearance.glass, GlassMode::LegacyAcrylic);
+    }
+
+    #[test]
+    fn ui_show_details_roundtrips_through_toml() {
+        let mut cfg = Config::default();
+        assert!(cfg.ui.show_details);
+        cfg.ui.show_details = false;
+        cfg.ui.show_preview = false;
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(text.contains("show_details = false"));
+        assert!(text.contains("show_preview = false"));
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert!(!back.ui.show_details);
+        assert!(!back.ui.show_preview);
+    }
+
+    #[test]
+    fn file_search_backend_roundtrips() {
+        let mut cfg = Config::default();
+        cfg.search.file_backend = FileBackend::Arke;
+        cfg.search.arke_path = r"D:\Tools\Arke\arke.exe".to_string();
+        cfg.search.auto_start_everything = false;
+        cfg.search.auto_start_arke = false;
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert_eq!(back.search.file_backend, FileBackend::Arke);
+        assert_eq!(back.search.arke_path, r"D:\Tools\Arke\arke.exe");
+        assert!(!back.search.auto_start_everything);
+        assert!(!back.search.auto_start_arke);
+        assert_eq!(FileBackend::parse("Everything"), Some(FileBackend::Everything));
+        assert_eq!(FileBackend::parse("unknown"), None);
+    }
+
+    #[test]
+    fn agent_switch_roundtrips_through_toml() {
+        let mut cfg = Config::default();
+        cfg.agent.enabled = false;
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert!(!back.agent.enabled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn data_dir_is_the_exe_directory() {
+        let exe = std::env::current_exe().expect("current exe");
+        let expected = exe.parent().expect("exe parent").to_path_buf();
+        assert_eq!(data_dir(), expected);
+    }
+}

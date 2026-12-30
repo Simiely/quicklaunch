@@ -1,0 +1,8905 @@
+//! Windows 实现：目录扫描、热键、弹出窗口（搜索框 + 结果列表）、目标启动、消息循环。
+//!
+//! 常驻设计：热键由系统投递到线程消息队列，空闲零 CPU；不创建浏览器内核进程。
+//! 窗口为无标题栏的悬浮搜索框（顶部居中），ESC / 点击外部隐藏。
+//! 本文件仅在 `cfg(windows)` 下编译；非 Windows 环境由 `platform/mod.rs` 的空桩替代。
+
+#![cfg(windows)]
+
+use crate::core::query::{self, ScoredItem};
+use crate::core::{Annotation, Catalog, EntryKind, Fact, Item, ItemId, SourceProvider};
+use crate::provider::shortcuts::make_fact;
+use crate::provider::{UrlEntry, UrlProvider};
+use crate::config::{
+    clamp_max_results, AgentConfig, AppearanceConfig, Config, FileBackend, FileSort, GlassMode,
+    HotkeyConfig, ScanConfig, SearchConfig, UiConfig, MAX_RESULTS_LIMIT,
+};
+use crate::storage::CatalogStore;
+use crate::platform::everything;
+use crate::web;
+use crate::platform::winres::{
+    ComApartment, OwnedBitmap, OwnedBrush, OwnedFont, OwnedIcon, OwnedMemDc, OwnedMenu,
+    OwnedModule, OwnedPen,
+};
+use std::ffi::OsStr;
+use std::mem::zeroed;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{BOOL, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
+    GetMonitorInfoW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, StretchBlt, SRCCOPY,
+    IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, UpdateWindow,
+    SetBkColor, PS_SOLID,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::UI::Controls::SetWindowTheme;
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, GetAsyncKeyState, RegisterHotKey, SetFocus,
+    UnregisterHotKey, KEYEVENTF_KEYUP, ReleaseCapture, SetCapture,
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RMENU, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, SHGetFileInfoW, SHGetFolderPathW, SHBrowseForFolderW,
+    SHGetPathFromIDListW, BROWSEINFOW, CSIDL_COMMON_DESKTOPDIRECTORY,
+    CSIDL_COMMON_PROGRAMS, CSIDL_DESKTOP, CSIDL_PROGRAMS, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, BringWindowToTop, CallNextHookEx, CallWindowProcW, CopyIcon,
+    CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow,
+    DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, LoadIconW, TrackPopupMenuEx, DI_NORMAL, HICON,
+    HTCAPTION, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO,
+    SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
+    EnumWindows, GetClassNameW,
+    WM_SETREDRAW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, GetWindowRect, RegisterWindowMessageW,
+    KBDLLHOOKSTRUCT, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN,
+    LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, LB_DELETESTRING,
+    LB_INSERTSTRING, WM_MOUSEWHEEL, LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LoadCursorW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    UnhookWindowsHookEx, UnregisterClassW, EN_CHANGE, ES_AUTOHSCROLL, WS_VSCROLL, SetTimer, KillTimer, WM_TIMER,
+    GWLP_USERDATA, GWLP_WNDPROC, HHOOK, GWL_EXSTYLE,
+    SetLayeredWindowAttributes, LWA_COLORKEY, WS_EX_LAYERED,
+    WM_SETCURSOR, WM_CAPTURECHANGED, WM_MOUSEMOVE, IDC_SIZEWE, SetCursor,
+    HWND_TOPMOST, IDC_ARROW, LockSetForegroundWindow, LSFW_UNLOCK, MSG,
+    SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SPIF_SENDCHANGE, SPI_GETWORKAREA,
+    SwitchToThisWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_HOTKEY, TranslateMessage, WM_KEYDOWN, WM_KEYUP, WM_MEASUREITEM, WM_PAINT, WM_SETFONT, WM_SIZE,
+    WM_ERASEBKGND,
+    WM_SETFOCUS, WM_KILLFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_IME_STARTCOMPOSITION, WM_IME_ENDCOMPOSITION,
+    WNDCLASSEXW, WS_CHILD, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
+};
+
+// 静态控件样式（windows-sys 放在 SystemServices，未启用该 feature，这里按 WinUser.h 取值）
+const SS_CENTER: u32 = 0x0001;
+const SS_NOPREFIX: u32 = 0x0080;
+const SS_CENTERIMAGE: u32 = 0x0200;
+const WS_EX_TRANSPARENT: u32 = 0x00000020;
+const HTTRANSPARENT: isize = -1;
+const CS_DBLCLKS_STYLE: u32 = 0x0008;
+
+const HOTKEY_ID: i32 = 1;
+const EDIT_ID: i32 = 1002;
+const LIST_ID: i32 = 1003;
+const HINT_ID: i32 = 1004;
+const TRAY_ID: u32 = 1;
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_APP_ICON: u32 = WM_APP + 2;
+const WM_APP_SEARCH_RESULTS: u32 = WM_APP + 3;
+const WM_APP_PREVIEW: u32 = WM_APP + 4;
+const TIMER_FILE_RETRY: usize = 2;
+const TIMER_PREVIEW: usize = 3;
+const TIMER_FILE_SEARCH: usize = 4;
+const TIMER_SCROLL: usize = 5;
+/// 文件预览选中防抖（毫秒）
+const PREVIEW_DEBOUNCE_MS: u32 = 180;
+/// 本地文件搜索输入防抖（毫秒）：Arke 与 Everything 共用，合并连续输入后再提交后台查询。
+const FILE_SEARCH_DEBOUNCE_MS: u32 = 45;
+/// 连续输入时最长等待：超过该时间未派发搜索，就先对当前输入派发一次中间查询，
+/// 避免快速打字期间结果列表完全不刷新。
+const FILE_SEARCH_MAX_WAIT_MS: u64 = 160;
+/// Everything 主结果返回后，对 Arke 拼音补召的额外等待预算。
+/// 2 字符常见查询（wx/ps）Arke 需 70~100ms，只等极短时间避免拖慢输入；
+/// 3 字符以上（如 csbg → 测试报告）通常 2~45ms 返回，给足预算以保证拼音召回质量。
+const PINYIN_RECALL_WAIT_SHORT_MS: u64 = 6;
+const PINYIN_RECALL_WAIT_LONG_MS: u64 = 45;
+/// Everything 自动启动后的探测次数与间隔（约 5 秒），超时后 auto 模式回退 Arke/提示。
+const FILE_RETRY_MAX: u8 = 12;
+const FILE_RETRY_MS: u32 = 400;
+const IDM_SHOW: usize = 1001;
+const IDM_EXIT: usize = 1002;
+const IDM_LOCK: usize = 1003;
+const IDM_SETTINGS: usize = 1004;
+const IDM_WEB: usize = 1005;
+const IDM_SORT_BASE: usize = 1100;
+const TIMER_RELOAD: usize = 1;
+const WM_CLOSE: u32 = 0x0010;
+// Shell 5.0+ 通知区域键盘激活通知（shellapi.h）
+const NIN_SELECT: u32 = 0x0400;
+const NIN_KEYSELECT: u32 = 0x0401;
+
+/// 内嵌的应用图标（托盘 / 兜底默认图标）。
+const APP_ICON_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
+
+// 配色（COLORREF = 0x00BBGGRR）—— 深色模式；与 quicklaunch-ui-demo.html 的设计 Token 对齐
+const COLOR_BG: u32 = 0x0018120F; // 主背景 #0F1218（同时是旧版亚克力色键）
+const COLOR_CARD: u32 = 0x00231B17; // 预览卡片 #171B23
+const COLOR_CARD_BORDER: u32 = 0x003B312C; // 卡片/描边 #2C313B
+const COLOR_SELECTED: u32 = 0x00422F1E; // 选中行填充 #1E2F42
+const COLOR_SELECTED_BORDER: u32 = 0x00916A45; // 选中行描边 #456A91
+const COLOR_TEXT: u32 = 0x00F8F4F2; // 主文字 #F2F4F8
+const COLOR_TEXT2: u32 = 0x00BFB0A8; // 次级文字 #A8B0BF
+const COLOR_TEXT3: u32 = 0x008D7B72; // 弱化文字 #727B8D
+const COLOR_TEXT_SELECTED: u32 = 0x00F8F4F2;
+const COLOR_ACCENT: u32 = 0x00FF9D5B; // 强调色亮蓝 #5B9DFF
+const COLOR_ACCENT_BTN: u32 = 0x00F6823B; // 主按钮蓝 #3B82F6
+const COLOR_DIVIDER: u32 = 0x00322A26; // 分割线 #262A32
+const COLOR_HINT: u32 = 0x00BFB0A8; // 次级文字 #A8B0BF
+/// 输入状态下列表文字淡化色：避免结果文字抢过输入框的视觉焦点。
+const COLOR_TEXT_DIM: u32 = 0x009E918A; // #8A919E
+const COLOR_HINT_DIM: u32 = 0x008D7B72; // #727B8D
+const COLOR_TEXT_SELECTED_DIM: u32 = 0x00BFA89A; // #9AA8BF
+const COLOR_LOCK_ON: u32 = 0x0099D334; // 锁定状态绿字 #34D399
+const COLOR_FIELD: u32 = 0x00231B17; // 卡片/输入区底色 #171B23
+const COLOR_SIDEBAR: u32 = 0x0016100D; // 设置窗口侧栏底色 #0D1016
+const COLOR_BTN: u32 = 0x00332B25; // 次级按钮底色 #252B33
+const COLOR_BTN_BORDER: u32 = 0x003B312C; // 按钮描边 #2C313B
+const COLOR_OK: u32 = 0x0099D334; // 成功状态字 #34D399
+const COLOR_ERR: u32 = 0x00828BF2; // 错误状态字 #F28B82
+const COLOR_ICON_TILE: u32 = 0x00302520; // 图标底座 #202530
+const COLOR_SEG_ACTIVE: u32 = 0x0042332B; // 模式切换活动段 #2B3342
+const COLOR_STAGE: u32 = 0x0016100D; // 预览舞台 #0D1016
+const COLOR_KEYCAP: u32 = 0x00342C27; // 快捷键键帽 #272C34
+const COLOR_CHIP: u32 = 0x002B2520; // 标签胶囊 #20252B
+const COLOR_LOCK_BG: u32 = 0x0022281C; // 锁定激活底 #1C2822
+const COLOR_ACCENT_DIM: u32 = 0x00442C1F; // 强调色低饱和底 #1F2C44
+
+/// 当前窗口的 App 指针（单窗口单实例）。
+static mut APP_PTR: isize = 0;
+/// 是否正在拖动右侧面板分界线。
+static mut PANEL_DRAGGING: bool = false;
+
+/// 低层键盘钩子（RegisterHotKey 被占用时的后备通道）及其匹配条件。
+static mut HOTKEY_HOOK: isize = 0;
+static mut HOOK_MODS: u32 = 0;
+static mut HOOK_VK: u32 = 0;
+/// 本次热键组合已触发、正在等待按键抬起（防止按住连发重复切换）。
+static mut HOTKEY_HELD: bool = false;
+
+/// GDI 资源（进程内单窗口，退出即释放；WM_DESTROY 里显式删除）。
+static mut BRUSH_BG: isize = 0;
+static mut BRUSH_ACCENT: isize = 0;
+static mut BRUSH_ACCENT_BTN: isize = 0;
+static mut BRUSH_ACCENT_DIM: isize = 0;
+static mut BRUSH_DIVIDER: isize = 0;
+static mut BRUSH_FIELD: isize = 0;
+static mut BRUSH_CARD: isize = 0;
+static mut BRUSH_SIDEBAR: isize = 0;
+static mut BRUSH_BTN: isize = 0;
+static mut BRUSH_ICON_TILE: isize = 0;
+static mut BRUSH_SELECTED: isize = 0;
+static mut BRUSH_SEG_ACTIVE: isize = 0;
+static mut BRUSH_STAGE: isize = 0;
+static mut BRUSH_KEYCAP: isize = 0;
+static mut BRUSH_CHIP: isize = 0;
+static mut BRUSH_LOCK_BG: isize = 0;
+static mut PEN_DIVIDER: isize = 0;
+static mut PEN_ICON: isize = 0;
+static mut PEN_CARD_BORDER: isize = 0;
+static mut PEN_SELECTED_BORDER: isize = 0;
+static mut PEN_ACCENT: isize = 0;
+static mut PEN_NONE: isize = 0;
+
+/// 新 UI 布局常量（逻辑像素 @96dpi）：顶栏 72 / 底栏 48 / 列表标题 34 / 内容边距 16。
+const TOPBAR_H: f32 = 72.0;
+const FOOTER_H: f32 = 48.0;
+const LIST_META_H: f32 = 34.0;
+const CONTENT_PAD: f32 = 16.0;
+const MODE_SWITCH_W: f32 = 206.0;
+const MODE_SWITCH_H: f32 = 38.0;
+/// 设置窗口句柄（0 表示未打开）与窗口类是否已注册。
+static mut SETTINGS_HWND: isize = 0;
+static mut SETTINGS_CLASS_REGISTERED: bool = false;
+/// 设置窗口正在关闭：此期间主窗口失焦不得自动隐藏（否则关闭设置后主窗口也消失）。
+static mut IN_SETTINGS_CLOSE: bool = false;
+/// 设置窗口刚关闭的时间：关闭后的短暂时间内同样不让失焦自动隐藏主窗口
+/// （关闭顶层窗口时系统可能异步投递 WA_INACTIVE，晚于关闭流程到达）。
+static mut SETTINGS_CLOSED_AT: Option<Instant> = None;
+/// 外部（MCP）修改配置后写入的 reload.signal 文件时间戳，用于定时器检测重载。
+static mut LAST_RELOAD_STAMP: Option<SystemTime> = None;
+static mut FONT_SEARCH: isize = 0;
+static mut FONT_TITLE: isize = 0;
+static mut FONT_LIST: isize = 0;
+static mut FONT_PANEL: isize = 0;
+static mut FONT_HINT: isize = 0;
+
+/// 最近一次唤出时刻：抑制刚显示瞬间误触的 WA_INACTIVE 自动隐藏。
+static mut SHOWN_AT: Option<Instant> = None;
+/// 最近一次托盘左键激活时刻：合并双击产生的 WM_LBUTTONUP/WM_LBUTTONDBLCLK，避免显示后立刻又被切回。
+static mut TRAY_CLICK_AT: Option<Instant> = None;
+
+/// 当前锚定的显示器（HMONITOR）：用户把窗口拖到哪块屏，之后唤出就居中在哪块屏；
+/// 0 表示尚未拖拽过，唤出时取鼠标所在显示器。
+static mut ANCHOR_MONITOR: isize = 0;
+
+/// 是否正处于系统拖拽/缩放循环中（WM_ENTERSIZEMOVE ~ WM_EXITSIZEMOVE）。
+/// 跨屏拖拽触发 WM_DPICHANGED 时不能把窗口拉回居中，否则会打断用户拖拽。
+static mut IN_MOVE_LOOP: bool = false;
+
+/// Explorer 重启后广播的 "TaskbarCreated" 注册消息（0 表示尚未注册）。
+static mut TASKBAR_CREATED_MSG: u32 = 0;
+
+/// 搜索模式：应用/网址（默认）或本地文件（Everything）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Normal,
+    Files,
+}
+
+/// 本地文件预览面板内容（轻量内嵌：文本 / 图片缩略图 / 文件信息）。
+pub enum PreviewContent {
+    None,
+    Loading,
+    Text(String),
+    /// 缩略图由 OwnedBitmap 持有，PreviewContent 被替换或丢弃时自动 DeleteObject。
+    Image { hbmp: OwnedBitmap, w: i32, h: i32 },
+    Info(String),
+}
+
+/// 后台线程生成的预览结果，经 WM_APP_PREVIEW 回投 UI 线程。
+struct PreviewResult {
+    seq: u32,
+    path: String,
+    title: String,
+    meta: String,
+    content: PreviewContent,
+}
+
+/// 虚拟列表预计算的一行显示数据：宽字符串在结果生成时缓存，绘制/滚动时不再查列表窗口或临时分配。
+#[derive(Clone, Default)]
+pub struct ListRowView {
+    pub title: Vec<u16>,
+    pub detail: Vec<u16>,
+    pub dir: Vec<u16>,
+    pub is_file: bool,
+}
+
+/// 运行态：Catalog 快照、当前结果与窗口句柄。
+pub struct App {
+    pub catalog: Catalog,
+    pub max_results: usize,
+    pub file_backend: FileBackend,
+    /// 本地文件结果排序方式（相关度 / 名称 / 修改日期 / 创建日期 / 大小）。
+    pub file_sort: FileSort,
+    pub everything_path: String,
+    pub arke_path: String,
+    pub auto_start_arke: bool,
+    pub auto_start_everything: bool,
+    /// 结果列表是否显示详情第二行（路径/网址 + 标签/备注）。
+    pub show_details: bool,
+    /// 是否显示本地文件预览开关（配置文件持久化值）。
+    pub show_preview: bool,
+    /// 窗口模糊效果：无玻璃（默认纯深色）/ 旧版亚克力模糊。
+    pub glass: GlassMode,
+    pub results: Vec<ScoredItem>,
+    pub hwnd: HWND,
+    pub edit: HWND,
+    /// 搜索框占位提示：透明背景的 STATIC 子窗口，叠在编辑框上方（点击穿透给编辑框）。
+    pub placeholder: HWND,
+    pub placeholder_orig_proc: isize,
+    pub edit_orig_proc: isize,
+    pub dpi: u32,
+    // —— 自绘虚拟结果列表 ——
+    pub list_rows: Vec<ListRowView>,
+    pub row_icon_keys: Vec<String>,
+    pub empty_hint_text: String,
+    pub selected_index: usize,
+    pub top_index: usize,
+    pub wheel_accum: i32,
+    pub wheel_timer_active: bool,
+    // —— 图标与托盘（所有权见 IconStore / Arc<OwnedIcon>） ——
+    pub app_icon: Option<Arc<OwnedIcon>>,
+    pub icons: Vec<Option<Arc<OwnedIcon>>>,
+    pub icon_store: IconStore,
+    pub icon_gen: u32,
+    pub fetching: HashSet<String>,
+    pub tray_added: bool,
+    pub prev_empty: bool,
+    /// 输入法是否正在组合（preedit）中；组合期间不绘制占位提示，避免与输入法文字互相覆盖截断。
+    pub ime_composing: bool,
+    /// 锁定常显：开启后失焦 / Esc / 热键都不会隐藏窗口，可继续拖动与缩放。
+    pub pinned: bool,
+    // —— 本地文件检索（Everything IPC / Arke 命令行 API） ——
+    pub search_mode: SearchMode,
+    /// 正在等待的 Everything 回复消息号（0 表示没有挂起查询）。
+    pub file_expected: u32,
+    pub file_seq: u16,
+    /// 本地搜索请求代际：切换输入/切换后端后，旧的 Arke 后台结果自动丢弃。
+    pub file_gen: u32,
+    /// Everything 自动启动后的剩余重试次数（0 表示未在等待启动）。
+    pub file_retry_left: u8,
+    /// 本次会话是否已尝试过后台拉起 Everything（启动失败后不随每次按键反复拉起）。
+    pub file_autostart_attempted: bool,
+    /// 防抖 + 最大等待调度：本轮连续输入开始时间与最后一次按键时间。
+    pub file_search_pending_since: Option<std::time::Instant>,
+    pub file_search_last_input: Option<std::time::Instant>,
+    // —— 右侧详情 / 本地文件预览面板 ——
+    pub preview_enabled: bool,
+    /// 面板逻辑宽度（px@96dpi），可由分界线拖动调整；默认 252。
+    pub panel_width: f32,
+    pub preview_seq: u32,
+    pub preview_path: String,
+    pub preview_title: String,
+    pub preview_meta: String,
+    pub preview_content: PreviewContent,
+    /// 统一持有的 GDI 主题资源；在 run 结束时随 App 一起 Drop。
+    pub(crate) theme: Option<UiTheme>,
+}
+
+/// 图标缓存容量上限：只保留最近使用的少量图标，避免长会话搜索不同文件时句柄/内存持续增长。
+const ICON_CACHE_CAPACITY: usize = 24;
+/// 可见区上下各预取的行数，滚动时提前准备图标。
+const ICON_PREFETCH_ROWS: usize = 2;
+
+struct UiFonts {
+    search: OwnedFont,
+    title: OwnedFont,
+    list: OwnedFont,
+    panel: OwnedFont,
+    hint: OwnedFont,
+}
+
+impl UiFonts {
+    unsafe fn create(dpi: u32) -> Self {
+        let (search, title, list, panel, hint) = create_fonts(dpi);
+        Self {
+            search: OwnedFont::from_raw(search),
+            title: OwnedFont::from_raw(title),
+            list: OwnedFont::from_raw(list),
+            panel: OwnedFont::from_raw(panel),
+            hint: OwnedFont::from_raw(hint),
+        }
+    }
+
+    fn sync_globals(&self) {
+        unsafe {
+            FONT_SEARCH = self.search.raw();
+            FONT_TITLE = self.title.raw();
+            FONT_LIST = self.list.raw();
+            FONT_PANEL = self.panel.raw();
+            FONT_HINT = self.hint.raw();
+        }
+    }
+}
+
+/// 所有常驻 GDI 画笔/画刷/字体的唯一所有者。
+/// 绘制代码仍然读取 `static` 句柄作为只读镜像；句柄的真正创建与释放只在此结构体内发生。
+pub(crate) struct UiTheme {
+    brush_bg: OwnedBrush,
+    brush_accent: OwnedBrush,
+    brush_accent_btn: OwnedBrush,
+    brush_accent_dim: OwnedBrush,
+    brush_divider: OwnedBrush,
+    brush_field: OwnedBrush,
+    brush_card: OwnedBrush,
+    brush_sidebar: OwnedBrush,
+    brush_btn: OwnedBrush,
+    brush_icon_tile: OwnedBrush,
+    brush_selected: OwnedBrush,
+    brush_seg_active: OwnedBrush,
+    brush_stage: OwnedBrush,
+    brush_keycap: OwnedBrush,
+    brush_chip: OwnedBrush,
+    brush_lock_bg: OwnedBrush,
+    pen_divider: OwnedPen,
+    pen_icon: OwnedPen,
+    pen_card_border: OwnedPen,
+    pen_selected_border: OwnedPen,
+    pen_accent: OwnedPen,
+    fonts: UiFonts,
+}
+
+impl UiTheme {
+    pub(crate) unsafe fn new(dpi: u32) -> Self {
+        let brush = |color: u32| OwnedBrush::from_raw(CreateSolidBrush(color) as isize);
+        let pen = |width: i32, color: u32| {
+            OwnedPen::from_raw(CreatePen(PS_SOLID, width, color) as isize)
+        };
+        let theme = Self {
+            brush_bg: brush(COLOR_BG),
+            brush_accent: brush(COLOR_ACCENT),
+            brush_accent_btn: brush(COLOR_ACCENT_BTN),
+            brush_accent_dim: brush(COLOR_ACCENT_DIM),
+            brush_divider: brush(COLOR_DIVIDER),
+            brush_field: brush(COLOR_FIELD),
+            brush_card: brush(COLOR_CARD),
+            brush_sidebar: brush(COLOR_SIDEBAR),
+            brush_btn: brush(COLOR_BTN),
+            brush_icon_tile: brush(COLOR_ICON_TILE),
+            brush_selected: brush(COLOR_SELECTED),
+            brush_seg_active: brush(COLOR_SEG_ACTIVE),
+            brush_stage: brush(COLOR_STAGE),
+            brush_keycap: brush(COLOR_KEYCAP),
+            brush_chip: brush(COLOR_CHIP),
+            brush_lock_bg: brush(COLOR_LOCK_BG),
+            pen_divider: pen(1, COLOR_DIVIDER),
+            pen_icon: pen(2, COLOR_TEXT3),
+            pen_card_border: pen(1, COLOR_CARD_BORDER),
+            pen_selected_border: pen(1, COLOR_SELECTED_BORDER),
+            pen_accent: pen(1, COLOR_ACCENT),
+            fonts: UiFonts::create(dpi),
+        };
+        theme.sync_globals();
+        theme
+    }
+
+    fn sync_globals(&self) {
+        unsafe {
+            BRUSH_BG = self.brush_bg.raw();
+            BRUSH_ACCENT = self.brush_accent.raw();
+            BRUSH_ACCENT_BTN = self.brush_accent_btn.raw();
+            BRUSH_ACCENT_DIM = self.brush_accent_dim.raw();
+            BRUSH_DIVIDER = self.brush_divider.raw();
+            BRUSH_FIELD = self.brush_field.raw();
+            BRUSH_CARD = self.brush_card.raw();
+            BRUSH_SIDEBAR = self.brush_sidebar.raw();
+            BRUSH_BTN = self.brush_btn.raw();
+            BRUSH_ICON_TILE = self.brush_icon_tile.raw();
+            BRUSH_SELECTED = self.brush_selected.raw();
+            BRUSH_SEG_ACTIVE = self.brush_seg_active.raw();
+            BRUSH_STAGE = self.brush_stage.raw();
+            BRUSH_KEYCAP = self.brush_keycap.raw();
+            BRUSH_CHIP = self.brush_chip.raw();
+            BRUSH_LOCK_BG = self.brush_lock_bg.raw();
+            PEN_DIVIDER = self.pen_divider.raw();
+            PEN_ICON = self.pen_icon.raw();
+            PEN_CARD_BORDER = self.pen_card_border.raw();
+            PEN_SELECTED_BORDER = self.pen_selected_border.raw();
+            PEN_ACCENT = self.pen_accent.raw();
+        }
+        self.fonts.sync_globals();
+    }
+
+    /// 先创建新字体并同步到全局句柄，返回的旧字体由调用方在控件切换新字体后 Drop。
+    unsafe fn rebuild_fonts(&mut self, dpi: u32) -> UiFonts {
+        let old = std::mem::replace(&mut self.fonts, UiFonts::create(dpi));
+        self.fonts.sync_globals();
+        old
+    }
+}
+
+impl Drop for UiTheme {
+    fn drop(&mut self) {
+        unsafe {
+            BRUSH_BG = 0;
+            BRUSH_ACCENT = 0;
+            BRUSH_ACCENT_BTN = 0;
+            BRUSH_ACCENT_DIM = 0;
+            BRUSH_DIVIDER = 0;
+            BRUSH_FIELD = 0;
+            BRUSH_CARD = 0;
+            BRUSH_SIDEBAR = 0;
+            BRUSH_BTN = 0;
+            BRUSH_ICON_TILE = 0;
+            BRUSH_SELECTED = 0;
+            BRUSH_SEG_ACTIVE = 0;
+            BRUSH_STAGE = 0;
+            BRUSH_KEYCAP = 0;
+            BRUSH_CHIP = 0;
+            BRUSH_LOCK_BG = 0;
+            PEN_DIVIDER = 0;
+            PEN_ICON = 0;
+            PEN_CARD_BORDER = 0;
+            PEN_SELECTED_BORDER = 0;
+            PEN_ACCENT = 0;
+            FONT_SEARCH = 0;
+            FONT_TITLE = 0;
+            FONT_LIST = 0;
+            FONT_PANEL = 0;
+            FONT_HINT = 0;
+        }
+    }
+}
+
+/// 有界 LRU 图标缓存 + 进行中任务登记。
+pub struct IconStore {
+    cache: HashMap<String, Arc<OwnedIcon>>,
+    order: VecDeque<String>,
+    pending: HashSet<(u32, String)>,
+    capacity: usize,
+}
+
+impl IconStore {
+    pub fn new() -> Self {
+        Self {
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            pending: HashSet::new(),
+            capacity: ICON_CACHE_CAPACITY,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<OwnedIcon>> {
+        let icon = self.cache.get(key).cloned()?;
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_string());
+        Some(icon)
+    }
+
+    fn insert(&mut self, key: String, icon: Arc<OwnedIcon>) {
+        if self.cache.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.cache.len() >= self.capacity {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.cache.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.cache.insert(key, icon);
+    }
+
+    fn is_pending(&self, gen: u32, key: &str) -> bool {
+        self.pending.contains(&(gen, key.to_string()))
+    }
+
+    fn mark_pending(&mut self, gen: u32, key: &str) {
+        self.pending.insert((gen, key.to_string()));
+    }
+
+    fn finish_pending(&mut self, gen: u32, key: &str) {
+        self.pending.remove(&(gen, key.to_string()));
+    }
+
+    fn advance_generation(&mut self) {
+        // 旧代际的后台任务会被 generation 检查丢弃，对应 pending 登记一并清空。
+        self.pending.clear();
+    }
+
+    fn remove_url_icons(&mut self) {
+        self.cache.retain(|k, _| !k.starts_with("url:"));
+        self.order.retain(|k| !k.starts_with("url:"));
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.order.clear();
+        self.pending.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.cache.len()
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn dpi_scale(dpi: u32) -> f32 {
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+fn px(dpi: u32, logical: f32) -> i32 {
+    (logical * dpi_scale(dpi)).round() as i32
+}
+
+/// 主窗口统一几何模型：一次计算得到顶栏、搜索框、模式切换、列表/标题栏、预览卡片、
+/// 分界线、页脚与按钮矩形；布局与命中测试共用同一份结果，避免坐标散落在各处。
+#[derive(Clone, Copy)]
+struct MainLayout {
+    topbar: RECT,
+    header_divider_y: i32,
+    edit: RECT,
+    placeholder: RECT,
+    search_icon: RECT,
+    mode_switch: RECT,
+    mode_normal: RECT,
+    mode_files: RECT,
+    footer: RECT,
+    settings_btn: RECT,
+    lock_btn: RECT,
+    list_meta: RECT,
+    list: RECT,
+    preview: Option<RECT>,
+    splitter: RECT,
+}
+
+impl MainLayout {
+    fn compute(app: &App, w: i32, h: i32, dpi: u32) -> MainLayout {
+        MainLayout::compute_geometry(
+            w,
+            h,
+            dpi,
+            preview_enabled_for(app),
+            app.panel_width,
+            app.show_details,
+        )
+    }
+
+    fn compute_geometry(
+        w: i32,
+        h: i32,
+        dpi: u32,
+        preview_enabled: bool,
+        panel_width: f32,
+        show_details: bool,
+    ) -> MainLayout {
+        let w = w.max(1);
+        let h = h.max(1);
+        let topbar_h = px(dpi, TOPBAR_H);
+        let footer_pt = h - px(dpi, FOOTER_H);
+        let pad = px(dpi, CONTENT_PAD);
+
+        let topbar = RECT { left: 0, top: 0, right: w, bottom: topbar_h };
+        let header_divider_y = topbar_h - px(dpi, 1.0).max(1);
+
+        let switch_w = px(dpi, MODE_SWITCH_W);
+        let switch_h = px(dpi, MODE_SWITCH_H);
+        let mode_switch = RECT {
+            left: (w - pad - switch_w).max(pad),
+            top: (topbar_h - switch_h) / 2,
+            right: (w - pad).max(pad + switch_w),
+            bottom: (topbar_h - switch_h) / 2 + switch_h,
+        };
+        let seg_pad = px(dpi, 3.0);
+        let seg_mid = mode_switch.left + (mode_switch.right - mode_switch.left) / 2;
+        let mode_normal = RECT {
+            left: mode_switch.left + seg_pad,
+            top: mode_switch.top + seg_pad,
+            right: seg_mid,
+            bottom: mode_switch.bottom - seg_pad,
+        };
+        let mode_files = RECT {
+            left: seg_mid,
+            top: mode_switch.top + seg_pad,
+            right: mode_switch.right - seg_pad,
+            bottom: mode_switch.bottom - seg_pad,
+        };
+
+        let edit_h = px(dpi, 44.0);
+        let edit_left = px(dpi, 52.0);
+        let edit_right = (mode_switch.left - px(dpi, 14.0)).max(edit_left + px(dpi, 80.0));
+        let edit_top = (topbar_h - edit_h) / 2;
+        let edit = RECT { left: edit_left, top: edit_top, right: edit_right, bottom: edit_top + edit_h };
+        let placeholder = RECT {
+            left: edit.left + px(dpi, 2.0),
+            top: edit.top,
+            right: edit.right - px(dpi, 2.0),
+            bottom: edit.bottom,
+        };
+        let icon_sz = px(dpi, 28.0);
+        let icon_top = (topbar_h - icon_sz) / 2;
+        let search_icon = RECT {
+            left: px(dpi, 16.0),
+            top: icon_top,
+            right: px(dpi, 16.0) + icon_sz,
+            bottom: icon_top + icon_sz,
+        };
+
+        let footer = RECT { left: 0, top: footer_pt, right: w, bottom: h };
+        let btn_h = px(dpi, 36.0);
+        let btn_top = footer_pt + (px(dpi, FOOTER_H) - btn_h) / 2;
+        let lock_w = px(dpi, 88.0);
+        let set_w = px(dpi, 76.0);
+        let right_margin = px(dpi, 12.0);
+        let lock_btn = RECT {
+            left: w - right_margin - lock_w,
+            top: btn_top,
+            right: w - right_margin,
+            bottom: btn_top + btn_h,
+        };
+        let settings_btn = RECT {
+            left: lock_btn.left - px(dpi, 4.0) - set_w,
+            top: btn_top,
+            right: lock_btn.left - px(dpi, 4.0),
+            bottom: btn_top + btn_h,
+        };
+
+        let preview = if preview_enabled {
+            let margin = pad;
+            let top = topbar_h + px(dpi, 10.0);
+            let bottom = (footer_pt - px(dpi, 10.0)).max(top + px(dpi, 80.0));
+            let avail = (w - margin * 2).max(1);
+            let max_logical = ((avail as f32 / dpi_scale(dpi).max(0.1)) * 0.55)
+                .clamp(264.0, 420.0);
+            let want = px(dpi, panel_width.clamp(264.0, max_logical));
+            let pw = want.max(px(dpi, 264.0)).min(avail);
+            Some(RECT { left: w - margin - pw, top, right: w - margin, bottom })
+        } else {
+            None
+        };
+
+        let splitter = match preview {
+            Some(pr) => RECT {
+                left: pr.left - px(dpi, 16.0),
+                top: pr.top,
+                right: pr.left,
+                bottom: pr.bottom,
+            },
+            None => RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        };
+
+        let list_left = pad;
+        let list_right = match preview {
+            Some(pr) => (pr.left - px(dpi, 16.0)).max(list_left + px(dpi, 120.0)),
+            None => (w - pad).max(list_left + px(dpi, 120.0)),
+        };
+        let meta_top = topbar_h + px(dpi, 6.0);
+        let list_top = meta_top + px(dpi, LIST_META_H);
+        let list_bottom_limit = (footer_pt - px(dpi, 8.0)).max(list_top + px(dpi, 32.0));
+        let row_h = list_row_height(dpi, show_details).max(1);
+        let avail_h = (list_bottom_limit - list_top).max(row_h);
+        let list_h = (avail_h / row_h) * row_h;
+        let list_meta = RECT { left: list_left, top: meta_top, right: list_right, bottom: list_top };
+        let list = RECT { left: list_left, top: list_top, right: list_right, bottom: list_top + list_h };
+
+        MainLayout {
+            topbar,
+            header_divider_y,
+            edit,
+            placeholder,
+            search_icon,
+            mode_switch,
+            mode_normal,
+            mode_files,
+            footer,
+            settings_btn,
+            lock_btn,
+            list_meta,
+            list,
+            preview,
+            splitter,
+        }
+    }
+
+    /// 预览区底部操作按钮：主按钮（打开）与次按钮（在文件夹中显示），仅本地文件模式显示。
+    fn preview_buttons(&self, dpi: u32, files_mode: bool) -> Option<(RECT, RECT)> {
+        if !files_mode {
+            return None;
+        }
+        let pr = self.preview?;
+        let pad = px(dpi, 16.0);
+        let gap = px(dpi, 8.0);
+        let btn_h = px(dpi, 36.0);
+        let bottom = pr.bottom - px(dpi, 14.0);
+        let top = bottom - btn_h;
+        let inner_w = (pr.right - pr.left - pad * 2).max(1);
+        let primary_w = ((inner_w as f32) * 0.42).round() as i32;
+        let primary = RECT { left: pr.left + pad, top, right: pr.left + pad + primary_w, bottom };
+        let secondary = RECT {
+            left: primary.right + gap,
+            top,
+            right: pr.right - pad,
+            bottom,
+        };
+        Some((primary, secondary))
+    }
+}
+
+/// 底部「设置」按钮矩形（位于「锁定」按钮左侧）。
+fn settings_button_rect(client_w: i32, client_h: i32, dpi: u32) -> RECT {
+    MainLayout::compute_geometry(client_w, client_h, dpi, false, 308.0, true).settings_btn
+}
+
+/// 底部右侧「锁定 / 已锁定」按钮的客户区矩形（也用于命中测试与重绘区域）。
+fn lock_button_rect(client_w: i32, client_h: i32, dpi: u32) -> RECT {
+    MainLayout::compute_geometry(client_w, client_h, dpi, false, 308.0, true).lock_btn
+}
+
+fn point_in_rect(pt: &POINT, rc: &RECT) -> bool {
+    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+fn folder_path(csidl: u32) -> Option<PathBuf> {
+    let mut buf = [0u16; 260];
+    let hr = unsafe {
+        SHGetFolderPathW(ptr::null_mut(), csidl as i32, ptr::null_mut(), 0, buf.as_mut_ptr())
+    };
+    if hr != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// 通过 IShellLinkW + IPersistFile 解析 .lnk 的真实目标与工作目录（MS Learn「Shell Links」示例的 FFI 版本）。
+/// 只读快捷方式内已保存的路径，不调用 Resolve 做网络/UI 搜索，避免拖慢启动扫描。
+unsafe fn resolve_lnk(path: &PathBuf) -> Option<(String, String)> {
+    const CLSID_SHELLLINK: GUID = GUID {
+        data1: 0x0002_1401,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const IID_ISHELLLINKW: GUID = GUID {
+        data1: 0x0002_14F9,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    const IID_IPERSISTFILE: GUID = GUID {
+        data1: 0x0000_010B,
+        data2: 0,
+        data3: 0,
+        data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+    };
+    let p = wide(&path.to_string_lossy());
+    let mut psl: *mut std::ffi::c_void = ptr::null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_SHELLLINK,
+        ptr::null_mut(),
+        1, // CLSCTX_INPROC_SERVER
+        &IID_ISHELLLINKW,
+        &mut psl,
+    );
+    if hr < 0 || psl.is_null() {
+        return None;
+    }
+    let vt = *(psl as *mut *const usize);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        std::mem::transmute(*vt.add(2));
+    let qi: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> i32 = std::mem::transmute(*vt.add(0));
+    let get_path: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut u16,
+        i32,
+        *mut std::ffi::c_void,
+        u32,
+    ) -> i32 = std::mem::transmute(*vt.add(3));
+    let get_wd: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u16, i32) -> i32 =
+        std::mem::transmute(*vt.add(8));
+    let mut out = None;
+    let mut ppf: *mut std::ffi::c_void = ptr::null_mut();
+    if qi(psl, &IID_IPERSISTFILE, &mut ppf) >= 0 && !ppf.is_null() {
+        let pvt = *(ppf as *mut *const usize);
+        let load: unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, u32) -> i32 =
+            std::mem::transmute(*pvt.add(5));
+        let prel: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*pvt.add(2));
+        if load(ppf, p.as_ptr(), 0) >= 0 {
+            let mut buf = [0u16; 520];
+            if get_path(psl, buf.as_mut_ptr(), buf.len() as i32, ptr::null_mut(), 0) >= 0 {
+                let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if n > 0 {
+                    let target = String::from_utf16_lossy(&buf[..n]);
+                    let mut wbuf = [0u16; 520];
+                    let wd = if get_wd(psl, wbuf.as_mut_ptr(), wbuf.len() as i32) >= 0 {
+                        let wn = wbuf.iter().position(|&c| c == 0).unwrap_or(0);
+                        String::from_utf16_lossy(&wbuf[..wn])
+                    } else {
+                        String::new()
+                    };
+                    out = Some((target, wd));
+                }
+            }
+        }
+        prel(ppf);
+    }
+    release(psl);
+    out
+}
+
+fn walk(dir: &PathBuf, out: &mut Vec<Fact>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, out);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        if ext != "lnk" && ext != "exe" {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        // 跳过 macOS 元数据等隐藏文件（如 ._cache_xxx），避免污染默认列表
+        if stem.is_empty() || stem.starts_with('.') {
+            continue;
+        }
+        let name = stem.to_string();
+        let target = path.to_string_lossy().to_string();
+        let mut keywords = vec![dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()];
+        // .lnk：记录快捷方式本身用于启动（保留参数/工作目录），把解析出的真实目标与目录加入检索关键词。
+        if ext == "lnk" {
+            let folder = path.parent().unwrap_or(dir);
+            if let Some((real, workdir)) = unsafe { resolve_lnk(&path) } {
+                if !real.is_empty() {
+                    keywords.push(real.clone());
+                    if let Some(rstem) = PathBuf::from(&real)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                    {
+                        if !rstem.is_empty() {
+                            keywords.push(rstem.to_string());
+                        }
+                    }
+                }
+                if !workdir.is_empty() && workdir != folder.to_string_lossy() {
+                    keywords.push(workdir);
+                }
+            }
+        }
+        out.push(make_fact(
+            target.clone(),
+            name,
+            target,
+            "shortcut",
+            keywords,
+        ));
+    }
+}
+
+/// 扫描开始菜单、桌面及用户附加文件夹；`start_menu` / `desktop` 控制两类系统目录是否纳入。
+pub fn scan_shortcuts(roots: &[PathBuf], start_menu: bool, desktop: bool) -> Vec<Fact> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut wanted: Vec<u32> = Vec::new();
+    if start_menu {
+        wanted.push(CSIDL_PROGRAMS);
+        wanted.push(CSIDL_COMMON_PROGRAMS);
+    }
+    if desktop {
+        wanted.push(CSIDL_DESKTOP);
+        wanted.push(CSIDL_COMMON_DESKTOPDIRECTORY);
+    }
+    for cs in wanted {
+        if let Some(p) = folder_path(cs) {
+            dirs.push(p);
+        }
+    }
+    dirs.extend(roots.iter().cloned());
+
+    let mut facts = Vec::new();
+    // IShellLinkW/IPersistFile 需要 COM；若调用线程已初始化（S_FALSE）则配对 CoUninitialize。
+    let com_hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    for dir in dirs {
+        walk(&dir, &mut facts);
+    }
+    if com_hr >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    // 同一程序常同时出现在「当前用户」与「所有用户」开始菜单里，按显示名去重，保留先扫到的。
+    let mut seen = std::collections::HashSet::new();
+    facts.retain(|f| seen.insert(f.name.to_lowercase()));
+    facts
+}
+
+/// 修饰键位掩码：Win / Alt / Ctrl / Shift。
+pub fn parse_modifiers(names: &[String]) -> u32 {
+    let mut mods: u32 = 0;
+    for n in names {
+        match n.to_lowercase().as_str() {
+            "win" => mods |= MOD_WIN,
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            _ => {}
+        }
+    }
+    mods
+}
+
+/// 主键虚拟键码；当前默认 Space。
+pub fn parse_vk(key: &str) -> u32 {
+    match key.to_lowercase().as_str() {
+        "space" => VK_SPACE as u32,
+        k if k.len() == 1 => k.chars().next().unwrap().to_ascii_uppercase() as u32,
+        _ => 0,
+    }
+}
+
+/// 启动目标：程序 / 快捷方式走 ShellExecute；网址交给默认浏览器。
+pub fn launch(target: &str, _kind: EntryKind) -> Result<(), String> {
+    let op = wide("open");
+    let target_w = wide(target);
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            op.as_ptr(),
+            target_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOW,
+        )
+    };
+    if rc.is_null() || rc as usize <= 32 {
+        return Err(format!("启动失败: {target}"));
+    }
+    Ok(())
+}
+
+/// 打开本地管理网页：确保后台 HTTP 服务已启动，再交给默认浏览器。
+pub fn open_web_dashboard() -> Result<(), String> {
+    let port = web::ensure_started();
+    if port == 0 {
+        return Err("本地管理网页启动失败：127.0.0.1:47820–47829 均被占用".to_string());
+    }
+    launch(&web::url(), EntryKind::Url)
+}
+
+/// 写出最新 MCP 接入配置（command 为当前 exe 绝对路径）。
+fn write_mcp_config_file() -> Result<PathBuf, String> {
+    let dir = ql_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "quicklaunch.exe".to_string());
+    let value = serde_json::json!({
+        "mcpServers": {
+            "quicklaunch": {
+                "command": exe,
+                "args": ["mcp"],
+                "env": {}
+            }
+        }
+    });
+    let path = dir.join("mcp-config.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&value).unwrap_or_default(),
+    )
+    .map_err(|e| format!("写入 MCP 配置失败: {e}"))?;
+    Ok(path)
+}
+
+/// 从 ICO 字节里选最合适的一张图创建 HICON（解析 ICONDIR/ICONDIRENTRY，兼容 DIB 与 PNG 条目）。
+/// `desired > 0` 时按目标显示尺寸取最接近的条目（优先不小于目标，避免拿 256px 给系统缩小发糊），
+/// `desired == 0` 时取最大条目。
+unsafe fn load_icon_from_ico_sized(bytes: &[u8], desired: i32) -> isize {
+    if bytes.len() < 22 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    // ICO 可能是多尺寸（含 PNG 压缩的 256px）：按尺寸排序逐个尝试，
+    // 任何一个 CreateIconFromResourceEx 失败就退回下一个，保证总能拿到可用图标。
+    let mut candidates: Vec<(i32, usize, u32)> = Vec::new();
+    for i in 0..count {
+        let e = 6 + i * 16;
+        if e + 16 > bytes.len() {
+            break;
+        }
+        let size = u32::from_le_bytes([bytes[e + 8], bytes[e + 9], bytes[e + 10], bytes[e + 11]]);
+        let off = u32::from_le_bytes([bytes[e + 12], bytes[e + 13], bytes[e + 14], bytes[e + 15]]) as usize;
+        let w = if bytes[e] == 0 { 256 } else { bytes[e] as i32 };
+        if size > 0 && off + size as usize <= bytes.len() {
+            candidates.push((w, off, size));
+        }
+    }
+    if desired > 0 {
+        candidates.sort_by_key(|&(w, _, _)| ((w - desired).abs(), if w < desired { 1 } else { 0 }));
+    } else {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    }
+    for &(_, off, size) in &candidates {
+        let hicon = CreateIconFromResourceEx(
+            bytes.as_ptr().add(off),
+            size,
+            1,
+            0x0003_0000,
+            0,
+            0,
+            0,
+        ) as isize;
+        if hicon != 0 {
+            return hicon;
+        }
+    }
+    0
+}
+
+unsafe fn load_icon_from_ico(bytes: &[u8]) -> isize {
+    load_icon_from_ico_sized(bytes, 0)
+}
+
+unsafe fn load_ico_file(path: &PathBuf) -> isize {
+    match std::fs::read(path) {
+        Ok(bytes) => load_icon_from_ico(&bytes),
+        Err(_) => 0,
+    }
+}
+
+fn url_icon_cache_path(url: &str) -> PathBuf {
+    // FNV-1a 64 当文件名，稳定且无额外依赖
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in url.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ql_data_dir()
+        .join("icons")
+        .join(format!("{h:016x}.ico"))
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// 后台拉取网站 favicon：用系统自带 curl，限时 4 秒、限 64KB，成功后写缓存并通知窗口重绘。
+/// 不阻塞 UI 线程，失败就保持默认地球图标；同一站点本次运行只尝试一次。
+/// 注意：保存设置时可能一次新增很多网址，不能让每个网址都直接起一个控制台进程——
+/// curl 是控制台程序，未设置 CREATE_NO_WINDOW 时 Windows 会为每次调用弹出 cmd 黑窗。
+/// 这里统一走「最多 4 个隐藏窗口 worker + 任务队列」，既不弹窗也避免几十个进程同时抢占 CPU。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FAVICON_WORKERS_MAX: usize = 4;
+static FAVICON_QUEUE: Mutex<VecDeque<(usize, String)>> = Mutex::new(VecDeque::new());
+static FAVICON_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn ensure_favicon_worker() {
+    loop {
+        let cur = FAVICON_WORKERS.load(Ordering::SeqCst);
+        if cur >= FAVICON_WORKERS_MAX {
+            return;
+        }
+        if FAVICON_WORKERS
+            .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            std::thread::spawn(favicon_worker_loop);
+            return;
+        }
+    }
+}
+
+fn favicon_worker_loop() {
+    loop {
+        let job = FAVICON_QUEUE
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        match job {
+            Some((hwnd_val, url)) => fetch_favicon_blocking(hwnd_val, &url),
+            None => {
+                FAVICON_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                // 退出前再确认一次，避免和刚入队的新任务擦肩而过。
+                let has_more = FAVICON_QUEUE
+                    .lock()
+                    .map(|q| !q.is_empty())
+                    .unwrap_or(false);
+                if has_more {
+                    ensure_favicon_worker();
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn spawn_favicon_fetch(hwnd: HWND, url: String) {
+    if host_of(&url).is_none() || url_icon_cache_path(&url).exists() {
+        return;
+    }
+    if let Ok(mut q) = FAVICON_QUEUE.lock() {
+        if q.iter().any(|(_, pending)| pending == &url) {
+            return;
+        }
+        q.push_back((hwnd as usize, url));
+    }
+    ensure_favicon_worker();
+}
+
+fn fetch_favicon_blocking(hwnd_val: usize, url: &str) {
+    let cache = url_icon_cache_path(url);
+    let Some(host) = host_of(url) else {
+        return;
+    };
+    let scheme = if url.starts_with("http://") { "http" } else { "https" };
+    let fav_url = format!("{scheme}://{host}/favicon.ico");
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = cache.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let status = std::process::Command::new("curl.exe")
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "4",
+            "--max-filesize",
+            "65536",
+            "-A",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "-o",
+        ])
+        .arg(&tmp)
+        .arg(&fav_url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    // 只接受真正的 ICO 数据（防 HTML 错误页被当图标）
+    let mut ok = false;
+    if let Ok(st) = status {
+        if st.success() {
+            if let Ok(bytes) = std::fs::read(&tmp) {
+                if bytes.len() > 22
+                    && bytes[0] == 0
+                    && bytes[1] == 0
+                    && bytes[2] == 1
+                    && bytes[3] == 0
+                    && std::fs::rename(&tmp, &cache).is_ok()
+                {
+                    ok = true;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    if ok {
+        unsafe {
+            PostMessageW(hwnd_val as HWND, WM_APP_ICON, 0, 0);
+        }
+    }
+}
+
+/// .url 文件的系统默认图标（地球），作为 favicon 未就绪/拉取失败时的占位。
+unsafe fn default_url_icon() -> isize {
+    let mut sfi: SHFILEINFOW = zeroed();
+    let fake = wide("quicklaunch\\site.url");
+    let ok = SHGetFileInfoW(
+        fake.as_ptr(),
+        0x80, // FILE_ATTRIBUTE_NORMAL
+        &mut sfi,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+    );
+    if ok != 0 && !sfi.hIcon.is_null() {
+        sfi.hIcon as isize
+    } else {
+        0
+    }
+}
+
+/// 按扩展名取系统文件图标（SHGFI_USEFILEATTRIBUTES 不访问磁盘，不走 Shell 解析路径）。
+unsafe fn shell_icon_for_extension(ext: &str) -> isize {
+    let fake_name = if ext.is_empty() {
+        "quicklaunch\\qlicon".to_string()
+    } else {
+        format!("quicklaunch\\qlicon.{ext}")
+    };
+    let w = wide(&fake_name);
+    let mut sfi: SHFILEINFOW = zeroed();
+    let ok = SHGetFileInfoW(
+        w.as_ptr(),
+        0x80, // FILE_ATTRIBUTE_NORMAL
+        &mut sfi,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+    );
+    if ok != 0 && !sfi.hIcon.is_null() {
+        sfi.hIcon as isize
+    } else {
+        0
+    }
+}
+
+/// 取快捷方式 / 程序对应的系统图标（Shell 会解析 .lnk 指向的目标）。
+unsafe fn shell_icon_for(target: &str) -> isize {
+    let mut sfi: SHFILEINFOW = zeroed();
+    let w = wide(target);
+    let ok = SHGetFileInfoW(
+        w.as_ptr(),
+        0,
+        &mut sfi,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_SMALLICON,
+    );
+    if ok != 0 && !sfi.hIcon.is_null() {
+        sfi.hIcon as isize
+    } else {
+        0
+    }
+}
+
+/// 某条结果的图标缓存键：本地文件按扩展名缓存通用图标（不触碰真实路径/网络盘），
+/// 网址按 URL 缓存，程序按目标路径缓存。
+pub fn item_icon_key(item: &Item) -> String {
+    match item.fact.kind {
+        EntryKind::File => {
+            let ext = Path::new(&item.fact.target)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            format!("fileext:{ext}")
+        }
+        EntryKind::Url => format!("url:{}", item.fact.target),
+        EntryKind::Program => format!("file:{}", item.fact.target),
+    }
+}
+
+/// 把搜索结果预计算成自绘列表行（标题/详情/目录宽字符串 + 图标键），
+/// populating 时一次性完成，后续绘制与滚动不再访问系统 API 或临时拼字符串。
+pub fn build_list_row(scored: &ScoredItem) -> ListRowView {
+    let item = &scored.item;
+    let (dir_str, is_file) = if item.fact.kind == EntryKind::File {
+        let dir = Path::new(&item.fact.target)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (dir, true)
+    } else {
+        (String::new(), false)
+    };
+    // 本地文件模式的第一行已经是文件名，第二行显示所在目录（再拼标签/备注），
+    // 避免把完整路径+文件名重复一遍，同目录下同名文件也能靠末尾目录区分。
+    let detail = if is_file {
+        let mut parts: Vec<String> = Vec::new();
+        if !dir_str.is_empty() {
+            parts.push(dir_str.clone());
+        }
+        if !item.annotation.tags.is_empty() {
+            parts.push(format!("标签：{}", item.annotation.tags.join(", ")));
+        }
+        if let Some(note) = item
+            .annotation
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("备注：{note}"));
+        }
+        parts.join("  ·  ")
+    } else {
+        entry_detail_line(&item.fact, &item.annotation)
+    };
+    ListRowView {
+        title: wide(item.display_name()),
+        detail: wide(&detail),
+        dir: wide(&dir_str),
+        is_file,
+    }
+}
+
+struct IconJob {
+    hwnd: usize,
+    gen: u32,
+    key: String,
+}
+
+/// 后台图标线程通过 WM_APP_ICON 回投的结果（lparam != 0）。
+/// HICON 所有权在结果内，收到后过期/被拒时 Drop 自动 DestroyIcon。
+struct IconResult {
+    gen: u32,
+    key: String,
+    icon: OwnedIcon,
+}
+
+static ICON_QUEUE: Mutex<VecDeque<IconJob>> = Mutex::new(VecDeque::new());
+static ICON_CV: Condvar = Condvar::new();
+static ICON_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static ICON_LATEST_GEN: AtomicU32 = AtomicU32::new(0);
+
+fn ensure_icon_worker() {
+    if ICON_WORKER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        std::thread::spawn(icon_worker_loop);
+    }
+}
+
+fn icon_worker_loop() {
+    loop {
+        let job = {
+            let mut q = match ICON_QUEUE.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(job) = q.pop_front() {
+                    break job;
+                }
+                q = match ICON_CV.wait(q) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        if job.gen != ICON_LATEST_GEN.load(Ordering::SeqCst) {
+            continue;
+        }
+        let draw_icon = unsafe {
+            if let Some(ext) = job.key.strip_prefix("fileext:") {
+                shell_icon_for_extension(ext)
+            } else if let Some(url) = job.key.strip_prefix("url:") {
+                let path = url_icon_cache_path(url);
+                let disk = if path.exists() { load_ico_file(&path) } else { 0 };
+                if disk != 0 {
+                    disk
+                } else {
+                    spawn_favicon_fetch(job.hwnd as HWND, url.to_string());
+                    default_url_icon()
+                }
+            } else if let Some(target) = job.key.strip_prefix("file:") {
+                shell_icon_for(target)
+            } else {
+                0
+            }
+        };
+        if job.gen != ICON_LATEST_GEN.load(Ordering::SeqCst) {
+            drop(unsafe { OwnedIcon::from_raw(draw_icon) });
+            continue;
+        }
+        let result = Box::new(IconResult {
+            gen: job.gen,
+            key: job.key,
+            icon: unsafe { OwnedIcon::from_raw(draw_icon) },
+        });
+        let ptr = Box::into_raw(result) as isize;
+        unsafe {
+            if PostMessageW(job.hwnd as HWND, WM_APP_ICON, 0, ptr as LPARAM) == 0 {
+                // Box/IconResult 析构，OwnedIcon 自动 DestroyIcon
+                drop(Box::from_raw(ptr as *mut IconResult));
+            }
+        }
+    }
+}
+
+fn request_icon_job(app: &mut App, key: &str) {
+    if app.icon_store.get(key).is_some() {
+        return;
+    }
+    let gen = app.icon_gen;
+    if app.icon_store.is_pending(gen, key) {
+        return;
+    }
+    app.icon_store.mark_pending(gen, key);
+    if let Ok(mut q) = ICON_QUEUE.lock() {
+        q.push_back(IconJob {
+            hwnd: app.hwnd as usize,
+            gen,
+            key: key.to_string(),
+        });
+        ICON_CV.notify_one();
+        ensure_icon_worker();
+    } else {
+        app.icon_store.finish_pending(gen, key);
+    }
+}
+
+unsafe fn tray_add(hwnd: HWND, app: &mut App) -> bool {
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = app.app_icon.as_ref().map(|i| i.raw()).unwrap_or(0) as HICON;
+    let tip = "QuickLaunch · Win+Alt+Space";
+    for (i, ch) in tip.encode_utf16().enumerate().take(127) {
+        nid.szTip[i] = ch;
+    }
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    app.tray_added = ok;
+    ok
+}
+
+unsafe fn tray_remove(hwnd: HWND, app: &mut App) {
+    if !app.tray_added {
+        return;
+    }
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    app.tray_added = false;
+}
+
+/// 托盘右键菜单的临时可见 owner：MS Learn 要求 TrackPopupMenu 前 owner 必须是前台窗口，
+/// 否则点击菜单外部不会收起；隐藏的主窗口无法成为前台，因此建一个屏幕外 1×1 弹窗。
+/// 同时为 owner 打开深色窗口主题（uxtheme 未文档化序号接口，失败则按系统默认样式降级）。
+unsafe fn create_menu_owner() -> HWND {
+    let class = wide("QuickLaunchMenuOwner");
+    let hinst = GetModuleHandleW(ptr::null());
+    let mut wc: WNDCLASSEXW = zeroed();
+    wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+    wc.lpfnWndProc = Some(DefWindowProcW);
+    wc.hInstance = hinst;
+    wc.lpszClassName = class.as_ptr();
+    let _ = RegisterClassExW(&wc); // 已注册时返回 0（ERROR_CLASS_ALREADY_EXISTS），忽略即可
+    let owner = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        class.as_ptr(),
+        class.as_ptr(),
+        WS_POPUP,
+        -32000,
+        -32000,
+        1,
+        1,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        hinst,
+        ptr::null_mut(),
+    );
+    if !owner.is_null() {
+        allow_dark_window(owner);
+    }
+    owner
+}
+
+/// 启动时强制本进程使用深色应用模式（Win10 1903+ / Win11 uxtheme 序号导出）：
+/// 135 = SetPreferredAppMode（2 = ForceDark），136 = FlushMenuThemes，104 = RefreshImmersiveColorPolicyState。
+/// 这样 TrackPopupMenuEx 创建的系统菜单 (#32768) 直接走深色主题；属于系统未文档化接口，
+/// 找不到导出或调用失败时不报错，菜单退回系统默认样式，不影响功能。
+static UXTHEME_MODULE: OnceLock<Option<OwnedModule>> = OnceLock::new();
+
+unsafe fn uxtheme_module() -> Option<&'static OwnedModule> {
+    UXTHEME_MODULE
+        .get_or_init(|| {
+            let ux = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+            if ux.is_null() {
+                None
+            } else {
+                Some(OwnedModule::from_raw(ux as isize))
+            }
+        })
+        .as_ref()
+}
+
+unsafe fn init_dark_mode() {
+    let Some(ux) = uxtheme_module() else {
+        return;
+    };
+    let ux = ux.raw() as _;
+    let set_preferred = GetProcAddress(ux, 135usize as *const u8);
+    let flush_menu = GetProcAddress(ux, 136usize as *const u8);
+    let refresh_policy = GetProcAddress(ux, 104usize as *const u8);
+    if let Some(f) = set_preferred {
+        let func: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+        func(2); // PreferredAppMode::ForceDark
+    }
+    if let Some(f) = refresh_policy {
+        let func: unsafe extern "system" fn() = std::mem::transmute(f);
+        func();
+    }
+    if let Some(f) = flush_menu {
+        let func: unsafe extern "system" fn() = std::mem::transmute(f);
+        func();
+    }
+}
+
+/// 允许指定窗口及其拥有的弹出菜单使用系统深色主题（uxtheme 序号 133 AllowDarkModeForWindow）。
+unsafe fn allow_dark_window(hwnd: HWND) {
+    if let Some(ux) = uxtheme_module() {
+        if let Some(f) = GetProcAddress(ux.raw() as _, 133usize as *const u8) {
+            let func: unsafe extern "system" fn(HWND, i32) -> i32 = std::mem::transmute(f);
+            func(hwnd, 1);
+        }
+    }
+    let theme = wide("DarkMode_Explorer");
+    SetWindowTheme(hwnd, theme.as_ptr(), ptr::null());
+}
+
+/// 托盘图标右键菜单：打开搜索 / 锁定常显 / 退出。
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let app_ptr = APP_PTR as *mut App;
+    let pinned = !app_ptr.is_null() && (*app_ptr).pinned;
+    let menu = OwnedMenu::from_raw(CreatePopupMenu());
+    if menu.raw().is_null() {
+        return;
+    }
+    let open = wide("打开搜索");
+    let lock = wide(if pinned { "取消锁定常显" } else { "锁定常显" });
+    let settings = wide("设置…");
+    let web_entry = wide("管理网页（程序与网址）");
+    let exit = wide("退出");
+    AppendMenuW(menu.raw(), MF_STRING, IDM_SHOW, open.as_ptr());
+    AppendMenuW(
+        menu.raw(),
+        MF_STRING | if pinned { MF_CHECKED } else { 0 },
+        IDM_LOCK,
+        lock.as_ptr(),
+    );
+    AppendMenuW(menu.raw(), MF_STRING, IDM_SETTINGS, settings.as_ptr());
+    AppendMenuW(menu.raw(), MF_STRING, IDM_WEB, web_entry.as_ptr());
+    AppendMenuW(menu.raw(), MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu.raw(), MF_STRING, IDM_EXIT, exit.as_ptr());
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    // MS Learn TrackPopupMenu 备注：owner 必须先成为前台窗口，并在菜单关闭后 PostMessage(WM_NULL)
+    // 强制任务切回本应用，避免第二次右键时菜单闪一下就消失。
+    let owner = create_menu_owner();
+    let menu_owner = if !owner.is_null() {
+        ShowWindow(owner, SW_SHOWNOACTIVATE);
+        SetForegroundWindow(owner);
+        owner
+    } else {
+        SetForegroundWindow(hwnd);
+        hwnd
+    };
+    let cmd = TrackPopupMenuEx(
+        menu.raw(),
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        menu_owner,
+        ptr::null(),
+    );
+    drop(menu);
+    PostMessageW(menu_owner, WM_NULL, 0, 0);
+    if !owner.is_null() {
+        DestroyWindow(owner);
+    }
+    match cmd as usize {
+        IDM_SHOW => {
+            if !app_ptr.is_null() {
+                show_launcher(hwnd, &mut *app_ptr);
+            }
+        }
+        IDM_LOCK => {
+            if !app_ptr.is_null() {
+                (*app_ptr).pinned = !(*app_ptr).pinned;
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+        }
+        IDM_SETTINGS => open_settings(hwnd),
+        IDM_WEB => {
+            let _ = open_web_dashboard();
+        }
+        IDM_EXIT => {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        _ => {}
+    }
+}
+
+/// 托盘左键：隐藏→唤出（清空输入）；已显示→仅置前聚焦、不清输入；已在前台且未锁定→隐藏。
+/// 合并 400ms 内连续事件，避免双击先唤出又立刻收起。
+unsafe fn tray_left_click(hwnd: HWND, app: &mut App) {
+    let now = Instant::now();
+    if let Some(t) = TRAY_CLICK_AT {
+        if now.duration_since(t).as_millis() < 400 {
+            return;
+        }
+    }
+    TRAY_CLICK_AT = Some(now);
+    if IsWindowVisible(hwnd) == 0 {
+        if !app.tray_added {
+            tray_add(hwnd, app);
+        }
+        show_launcher(hwnd, app);
+    } else if app.pinned || GetForegroundWindow() != hwnd {
+        activate_window(hwnd, app.edit);
+    } else {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 显示启动器：按当前尺寸与目标显示器重新居中、清空输入、刷新默认列表、拿到前台焦点。
+unsafe fn show_launcher(hwnd: HWND, app: &mut App) {
+    if !app.tray_added {
+        // 启动时 Explorer 尚未就绪等场景下补注册托盘图标
+        tray_add(hwnd, app);
+    }
+    let mon = target_monitor(hwnd);
+    center_on_monitor(hwnd, mon);
+    app.search_mode = SearchMode::Normal;
+    app.file_expected = 0;
+    app.file_gen = app.file_gen.wrapping_add(1);
+    app.file_retry_left = 0;
+    app.file_autostart_attempted = false;
+    KillTimer(hwnd, TIMER_FILE_RETRY);
+    let empty = wide("");
+    SetWindowTextW(app.edit, empty.as_ptr());
+    app.ime_composing = false;
+    refresh_list(app);
+    // 重绘搜索框底层（清掉上次可能残留的占位文字）后再画占位层
+    InvalidateRect(app.edit, ptr::null(), 1);
+    UpdateWindow(app.edit);
+    if !app.placeholder.is_null() {
+        InvalidateRect(app.placeholder, ptr::null(), 0);
+        UpdateWindow(app.placeholder);
+    }
+    InvalidateRect(hwnd, ptr::null(), 1);
+    SHOWN_AT = Some(Instant::now());
+    activate_window(hwnd, app.edit);
+}
+
+/// 常见启动器定位：目标显示器工作区水平居中，纵向位于偏上但不贴顶的位置（剩余空间下 30%）。
+/// 只改位置不改尺寸，因此每次唤出/尺寸变化后调用都会按最新窗口尺寸自适应。
+/// 常见启动器默认位置：工作区内水平居中，纵向按剩余可移动空间的下 30% 处偏移
+/// （视觉上位于屏幕偏上、但不贴顶；窗口或显示器尺寸变化时自动保持相对位置）。
+fn launch_default_pos(wa: &RECT, w: i32, h: i32) -> (i32, i32) {
+    let wa_w = (wa.right - wa.left).max(1);
+    let wa_h = (wa.bottom - wa.top).max(1);
+    let x = (wa.left + (wa_w - w) / 2).clamp(wa.left, (wa.right - w).max(wa.left));
+    let y = (wa.top + (wa_h - h) * 3 / 10).clamp(wa.top, (wa.bottom - h).max(wa.top));
+    (x, y)
+}
+
+unsafe fn center_on_monitor(hwnd: HWND, mon: HMONITOR) {
+    if mon.is_null() {
+        return;
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return;
+    }
+    let mut wr: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return;
+    }
+    let w = wr.right - wr.left;
+    let h = wr.bottom - wr.top;
+    let (x, y) = launch_default_pos(&mi.rcWork, w, h);
+    SetWindowPos(
+        hwnd,
+        ptr::null_mut(),
+        x,
+        y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+/// 把窗口整体夹回指定显示器的工作区，避免拖拽/改尺寸后落到屏幕外或压住任务栏。
+unsafe fn clamp_to_monitor(hwnd: HWND, mon: HMONITOR) {
+    if mon.is_null() {
+        return;
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return;
+    }
+    let mut wr: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return;
+    }
+    let w = wr.right - wr.left;
+    let h = wr.bottom - wr.top;
+    let wa = mi.rcWork;
+    let min_x = wa.left;
+    let max_x = (wa.right - w).max(wa.left);
+    let min_y = wa.top;
+    let max_y = (wa.bottom - h).max(wa.top);
+    let x = wr.left.clamp(min_x, max_x);
+    let y = wr.top.clamp(min_y, max_y);
+    if x != wr.left || y != wr.top {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 唤出时的目标显示器：用户拖拽锚定过的屏优先（仍存在时），否则跟随鼠标所在屏。
+unsafe fn target_monitor(hwnd: HWND) -> HMONITOR {
+    if ANCHOR_MONITOR != 0 {
+        let m = ANCHOR_MONITOR as HMONITOR;
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(m, &mut mi) != 0 {
+            return m;
+        }
+        ANCHOR_MONITOR = 0; // 显示器已断开，退回鼠标所在屏
+    }
+    let mut pt: POINT = zeroed();
+    if GetCursorPos(&mut pt) != 0 {
+        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !m.is_null() {
+            return m;
+        }
+    }
+    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+}
+
+/// 处理 DPI 变化：更新 DPI、重建字体、套用系统建议矩形（可选）、重排子控件并重新居中。
+unsafe fn apply_dpi_change(hwnd: HWND, app: &mut App, new_dpi: u32, suggested: Option<RECT>) {
+    if new_dpi != 0 {
+        app.dpi = new_dpi;
+    }
+    let dpi = app.dpi;
+    // 先建新字体并切换给控件，再让旧字体的 OwnedFont 析构释放，避免删除仍被控件选中的 GDI 对象
+    let old_fonts = if let Some(theme) = app.theme.as_mut() {
+        Some(theme.rebuild_fonts(dpi))
+    } else {
+        app.theme = Some(UiTheme::new(dpi));
+        None
+    };
+    if !app.edit.is_null() {
+        SendMessageW(app.edit, WM_SETFONT, FONT_SEARCH as WPARAM, 1);
+    }
+    if !app.placeholder.is_null() {
+        SendMessageW(app.placeholder, WM_SETFONT, FONT_SEARCH as WPARAM, 1);
+    }
+    if let Some(old) = old_fonts {
+        drop(old);
+    }
+    if let Some(r) = suggested {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    layout_window(hwnd, app);
+    // 正在拖拽中（跨屏触发 DPI 变化）时不要重新居中，避免把窗口从鼠标下拽走；
+    // 松手后的 WM_EXITSIZEMOVE 会夹回工作区，下次唤出再按常见方案居中。
+    if !IN_MOVE_LOOP {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        center_on_monitor(hwnd, mon);
+    }
+    InvalidateRect(hwnd, ptr::null(), 1);
+}
+
+/// 按 DPI 创建五套字体（搜索框 / 列表标题 / 列表正文与设置 / 预览标题 / 辅助提示）。
+unsafe fn create_fonts(dpi: u32) -> (isize, isize, isize, isize, isize) {
+    let family = wide("Microsoft YaHei UI");
+    let mk_font = |pt: f32, weight: i32| -> isize {
+        // 字号按 pt 换算成像素高度：px = pt * dpi / 72
+        let height = -((pt * dpi as f32 / 72.0).round() as i32);
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
+            family.as_ptr(),
+        ) as isize
+    };
+    (
+        mk_font(14.0, FW_NORMAL as i32),
+        mk_font(10.5, FW_SEMIBOLD as i32),
+        mk_font(10.5, FW_NORMAL as i32),
+        mk_font(12.0, FW_SEMIBOLD as i32),
+        mk_font(9.0, FW_NORMAL as i32),
+    )
+}
+
+// —— 本地文件检索：Everything IPC / Arke 命令行 API ——
+
+fn is_everything_window_class(cls: &str) -> bool {
+    cls == "EVERYTHING_TASKBAR_NOTIFICATION" || cls.starts_with("EVERYTHING_TASKBAR_NOTIFICATION_")
+}
+
+/// Everything 1.4 的窗口类是 `EVERYTHING_TASKBAR_NOTIFICATION`；
+/// 1.5a 会追加实例后缀（如 `EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)`），必须按前缀枚举。
+unsafe extern "system" fn find_everything_wnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut buf = [0u16; 128];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if n > 0 {
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        if is_everything_window_class(&cls) {
+            *(lparam as *mut HWND) = hwnd;
+            return 0;
+        }
+    }
+    1
+}
+
+unsafe fn find_everything_window() -> HWND {
+    let mut found: HWND = ptr::null_mut();
+    EnumWindows(
+        Some(find_everything_wnd_proc),
+        &mut found as *mut HWND as LPARAM,
+    );
+    found
+}
+
+
+fn first_existing_file(cands: &[PathBuf]) -> Option<PathBuf> {
+    cands.iter().find(|p| p.is_file()).cloned()
+}
+
+/// 查找 Everything.exe：优先配置路径，其次默认安装目录（含 Everything 1.5a），
+/// 最后扫描 Program Files 下以 Everything 开头的目录（兼容自定义/版本号目录名）。
+fn find_everything_exe(configured: &str) -> Option<PathBuf> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let p = PathBuf::from(configured);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if !roots.iter().any(|r| r == &p) {
+                roots.push(p);
+            }
+        }
+    }
+    if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(v).join("Programs"));
+    }
+    let exe_names = ["Everything.exe", "Everything64.exe", "Everything32.exe"];
+    for root in &roots {
+        for dir in ["Everything", "Everything 1.5a", "Everything 1.5", "Everything 1.4"] {
+            let cands: Vec<PathBuf> = exe_names.iter().map(|e| root.join(dir).join(e)).collect();
+            if let Some(p) = first_existing_file(&cands) {
+                return Some(p);
+            }
+        }
+    }
+    for root in &roots {
+        if let Ok(rd) = std::fs::read_dir(root) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !name.starts_with("everything") {
+                    continue;
+                }
+                let cands: Vec<PathBuf> = exe_names.iter().map(|e| dir.join(e)).collect();
+                if let Some(p) = first_existing_file(&cands) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 查找 arke.exe：优先配置路径，其次 `%LOCALAPPDATA%\Programs\Arke\arke.exe` 等默认位置。
+fn find_arke_exe(configured: &str) -> Option<PathBuf> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let p = PathBuf::from(configured);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(v);
+        cands.push(base.join("Programs").join("Arke").join("arke.exe"));
+        cands.push(base.join("Arke").join("arke.exe"));
+    }
+    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(v) = std::env::var_os(key) {
+            let base = PathBuf::from(v).join("Arke");
+            cands.push(base.join("arke.exe"));
+            cands.push(base.join("Arke.exe"));
+        }
+    }
+    first_existing_file(&cands)
+}
+
+/// 用 `-startup` 在后台拉起 Everything（不弹出搜索窗口，只驻留托盘提供 IPC）。
+fn start_everything_background(exe: &Path) -> bool {
+    Command::new(exe)
+        .arg("-startup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+/// 用 Arke 官方 `--background` 参数在后台启动（不开窗口、不抢焦点；单实例已有进程时由 Arke 自行处理）。
+fn start_arke_background(exe: &Path) -> bool {
+    Command::new(exe)
+        .arg("--background")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+struct SearchReply {
+    gen: u32,
+    /// 该结果对应的查询串；用于在用户继续输入（变成该查询的延长前缀）时展示中间结果。
+    query: String,
+    /// `None` 表示旧版 Everything 路径已提交成功，结果随后由 WM_COPYDATA 回投。
+    result: Option<Result<Vec<ScoredItem>, String>>,
+    /// 旧版 Everything 路径的回复号；用于判断超时错误是否已被真实回复覆盖。
+    legacy_msg: u32,
+}
+
+/// 解析 `arke.exe --api` 的 search 回复：`{"v":1,"hits":[{"path":...,"is_dir":...,"size":...}]}`；
+/// 错误回复为 `{"v":1,"error":{"code":"unavailable",...}}`。
+fn parse_arke_search_reply(stdout: &[u8], max_results: usize) -> Result<Vec<ScoredItem>, String> {
+    let text = String::from_utf8_lossy(stdout);
+    let Some(line) = text.lines().map(str::trim).filter(|l| !l.is_empty()).last() else {
+        return Err("Arke 未返回搜索结果".to_string());
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("解析 Arke 返回内容失败：{e}"))?;
+    if let Some(err) = value.get("error") {
+        let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
+        if code == "unavailable" {
+            return Err("Arke 搜索不可用：请确认 Arke 正在运行，并已开启「此电脑」搜索索引".to_string());
+        }
+        let message = err.get("message").and_then(|m| m.as_str()).unwrap_or(code);
+        return Err(format!("Arke 搜索失败：{message}"));
+    }
+    let mut out = Vec::new();
+    if let Some(hits) = value.get("hits").and_then(|h| h.as_array()) {
+        for hit in hits {
+            if out.len() >= max_results {
+                break;
+            }
+            let Some(path) = hit.get("path").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| path.to_string());
+            out.push(ScoredItem {
+                item: Item {
+                    fact: Fact {
+                        id: ItemId(format!("arke:{path}")),
+                        kind: EntryKind::File,
+                        name,
+                        target: path.to_string(),
+                        source: "Arke".to_string(),
+                        keywords: Vec::new(),
+                    },
+                    annotation: Default::default(),
+                },
+                score: 0,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn run_arke_search(exe: &Path, request: &str, max_results: usize) -> Result<Vec<ScoredItem>, String> {
+    use std::io::Write;
+    let mut child = Command::new(exe)
+        .arg("--api")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动 Arke 失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(request.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 Arke 返回失败：{e}"))?;
+    parse_arke_search_reply(&output.stdout, max_results)
+}
+
+enum SearchTask {
+    Arke {
+        exe: PathBuf,
+    },
+    Everything {
+        ev: usize,
+        reply_hwnd: usize,
+        reply_msg: u32,
+        /// 自动模式下 Everything 失败时的兜底 Arke 路径。
+        fallback_arke: Option<PathBuf>,
+        /// 用于并行补充中文拼音召回（Arke 开启时）；不要求 Everything 使用 Arke，仅补召回结果。
+        arke_exe: Option<PathBuf>,
+    },
+}
+
+struct SearchJob {
+    hwnd: usize,
+    gen: u32,
+    query: String,
+    max_results: usize,
+    task: SearchTask,
+}
+
+static SEARCH_QUEUE: Mutex<VecDeque<SearchJob>> = Mutex::new(VecDeque::new());
+static SEARCH_CV: Condvar = Condvar::new();
+static SEARCH_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+/// 最新搜索代际：排队/运行中的旧查询发现代际落后立即放弃（CLI 回退会终止旧子进程）。
+static SEARCH_LATEST_GEN: AtomicU32 = AtomicU32::new(0);
+/// 旧版 Everything（1.4 WM_COPYDATA）路径下由 Arke 补充的拼音召回结果，
+/// 在发送 QUERYW 前写入，由主线程处理 WM_COPYDATA 回复时按 reply_msg 取走合并。
+static LEGACY_PINYIN_EXTRAS: Mutex<Option<(u32, Vec<ScoredItem>)>> = Mutex::new(None);
+static CLI_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_search_worker() {
+    if SEARCH_WORKER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        std::thread::spawn(search_worker_loop);
+    }
+}
+
+fn search_worker_loop() {
+    loop {
+        let job = {
+            let mut q = match SEARCH_QUEUE.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(job) = q.pop_front() {
+                    break job;
+                }
+                q = match SEARCH_CV.wait(q) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        if job.gen != SEARCH_LATEST_GEN.load(Ordering::SeqCst) {
+            continue;
+        }
+        let result = match &job.task {
+            SearchTask::Arke { exe } => run_arke_search_job(&job, exe),
+            SearchTask::Everything {
+                ev,
+                reply_hwnd,
+                reply_msg,
+                fallback_arke,
+                arke_exe,
+            } => run_everything_search_job(
+                &job,
+                *ev,
+                *reply_hwnd,
+                *reply_msg,
+                fallback_arke,
+                arke_exe,
+            ),
+        };
+        // 旧版 Everything 提交成功后结果由 WM_COPYDATA 回投，这里不重复投递。
+        let Some(result) = result else {
+            continue;
+        };
+        let legacy_msg = match &job.task {
+            SearchTask::Everything { reply_msg, .. } => *reply_msg,
+            SearchTask::Arke { .. } => 0,
+        };
+        // 已完成的结果即使在用户继续输入后也回投：UI 仅在它仍是当前输入的前缀时显示，
+        // 作为中间结果避免连续输入期间列表完全不刷新。
+        let reply = Box::new(SearchReply {
+            gen: job.gen,
+            query: job.query.clone(),
+            result: Some(result),
+            legacy_msg,
+        });
+        let ptr = Box::into_raw(reply) as isize;
+        unsafe {
+            if PostMessageW(
+                job.hwnd as HWND,
+                WM_APP_SEARCH_RESULTS,
+                job.gen as WPARAM,
+                ptr as LPARAM,
+            ) == 0
+            {
+                let _ = Box::from_raw(ptr as *mut SearchReply);
+            }
+        }
+    }
+}
+
+/// Arke 常驻进程的命名管道名：`\\.\pipe\arke.<session>.<USERNAME>`（release 版，非便携模式）。
+fn arke_pipe_name() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    if user.is_empty() {
+        return None;
+    }
+    let mut session: u32 = 0;
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    if ok == 0 {
+        return None;
+    }
+    Some(format!(r"\\.\pipe\arke.{session}.{user}"))
+}
+
+/// 直连 Arke 常驻命名管道（不创建新进程）：发送 UTF-16LE 的 `api\0<JSON>\0`，读取 UTF-8 JSON 回复。
+/// 返回 None 表示管道不可用/协议失败，需要回退 CLI；返回 Some 表示拿到了 Arke 的正式回复（含业务错误）。
+fn run_arke_pipe_search(
+    pipe: &str,
+    request: &str,
+    max_results: usize,
+) -> Option<Result<Vec<ScoredItem>, String>> {
+    use std::io::{Read, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+        .ok()?;
+    let mut payload: Vec<u8> = Vec::with_capacity(64 + request.len() * 2);
+    for ch in "api".encode_utf16() {
+        payload.extend_from_slice(&ch.to_le_bytes());
+    }
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    for ch in request.encode_utf16() {
+        payload.extend_from_slice(&ch.to_le_bytes());
+    }
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    if file.write_all(&payload).is_err() {
+        return None;
+    }
+    let _ = file.flush();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut used = 0usize;
+    loop {
+        if used >= buf.len() {
+            if buf.len() >= 4 * 1024 * 1024 {
+                break;
+            }
+            buf.resize((buf.len() * 2).min(4 * 1024 * 1024), 0);
+        }
+        match file.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                used += n;
+                if serde_json::from_slice::<serde_json::Value>(&buf[..used]).is_ok() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if used == 0 || serde_json::from_slice::<serde_json::Value>(&buf[..used]).is_err() {
+        return None;
+    }
+    Some(parse_arke_search_reply(&buf[..used], max_results))
+}
+
+/// CLI 回退：输出重定向到临时文件（避免管道写满死锁，也不需要每请求新建读线程），
+/// 轮询子进程，发现代际已过期就立即终止。
+fn run_arke_cli_job(
+    exe: &Path,
+    request: &str,
+    max_results: usize,
+    gen: u32,
+) -> Option<Result<Vec<ScoredItem>, String>> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let tmp = std::env::temp_dir().join(format!(
+        "ql_arke_{}_{}.json",
+        std::process::id(),
+        CLI_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let out_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&tmp)
+    {
+        Ok(f) => f,
+        Err(e) => return Some(Err(format!("启动 Arke 失败：{e}"))),
+    };
+    let out_child = match out_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Some(Err(format!("启动 Arke 失败：{e}")));
+        }
+    };
+    let mut child = match Command::new(exe)
+        .arg("--api")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(out_child))
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Some(Err(format!("启动 Arke 失败：{e}")));
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(request.as_bytes());
+    }
+    let start = Instant::now();
+    let status = loop {
+        if SEARCH_LATEST_GEN.load(Ordering::SeqCst) != gen {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed().as_millis() > 3000 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&tmp);
+                    return Some(Err("Arke 搜索超时".to_string()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&tmp);
+                return Some(Err(format!("等待 Arke 返回失败：{e}")));
+            }
+        }
+    };
+    if SEARCH_LATEST_GEN.load(Ordering::SeqCst) != gen {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut file = out_file;
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.read_to_end(&mut bytes);
+    let _ = std::fs::remove_file(&tmp);
+    let _ = status;
+    Some(parse_arke_search_reply(&bytes, max_results))
+}
+
+fn build_arke_request(query: &str, limit: usize) -> String {
+    serde_json::json!({
+        "v": 1,
+        "cmd": "search",
+        "query": query,
+        "limit": limit.clamp(1, 1000),
+        "scope": "computer"
+    })
+    .to_string()
+}
+
+/// 执行一次 Arke 查询：优先常驻命名管道，失败回退 CLI。
+fn run_arke_query(
+    exe: &Path,
+    query: &str,
+    limit: usize,
+    gen: u32,
+) -> Option<Result<Vec<ScoredItem>, String>> {
+    let request = build_arke_request(query, limit);
+    if let Some(pipe) = arke_pipe_name() {
+        if let Some(res) = run_arke_pipe_search(&pipe, &request, limit) {
+            return Some(res);
+        }
+    }
+    run_arke_cli_job(exe, &request, limit, gen)
+}
+
+/// Arke 查询管线：只负责召回候选池；原查询之外对纯 ASCII 短查询追加通配符缩写查询。
+/// 统一去重/打分/排序在 `populate_file_results` 中完成。
+/// 后端候选池上限：至少覆盖最终结果数，最多为后端单次查询允许上限。
+fn file_pool_limit(max_results: usize, hard_cap: usize) -> usize {
+    let want = clamp_max_results(max_results);
+    want.saturating_mul(4).min(hard_cap.max(want)).max(want)
+}
+
+fn run_arke_search_job(job: &SearchJob, exe: &Path) -> Option<Result<Vec<ScoredItem>, String>> {
+    let q = job.query.trim();
+    let want = clamp_max_results(job.max_results);
+    let short_ascii = query::is_ascii_alnum(q) && (2..=4).contains(&q.chars().count());
+    let pool_limit = if short_ascii {
+        MAX_RESULTS_LIMIT
+    } else {
+        file_pool_limit(want, MAX_RESULTS_LIMIT)
+    };
+    let first = match run_arke_query(exe, q, pool_limit, job.gen)? {
+        Ok(items) => items,
+        Err(msg) => return Some(Err(msg)),
+    };
+    let mut all = first;
+    if let Some(pattern) = query::acronym_wildcard(q) {
+        let wildcard_limit = want.saturating_mul(10).clamp(100, MAX_RESULTS_LIMIT);
+        match run_arke_query(exe, &pattern, wildcard_limit, job.gen) {
+            Some(Ok(more)) => all.extend(more),
+            Some(Err(_)) => {}
+            None => return None,
+        }
+    }
+    Some(Ok(all))
+}
+
+fn everything_hit_to_scored(hit: everything::EverythingHit) -> Option<ScoredItem> {
+    let path = hit.path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let name = if hit.name.trim().is_empty() {
+        Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| path.to_string())
+    } else {
+        hit.name
+    };
+    Some(ScoredItem {
+        item: Item {
+            fact: Fact {
+                id: ItemId(format!("everything:{path}")),
+                kind: EntryKind::File,
+                name,
+                target: path.to_string(),
+                source: "Everything".to_string(),
+                keywords: Vec::new(),
+            },
+            annotation: Default::default(),
+        },
+        score: 0,
+    })
+}
+
+/// 旧版 Everything WM_COPYDATA 查询（在后台 worker 线程调用，不阻塞 UI 线程）。
+/// 成功时回复由 Everything 异步回投到主窗口，因此返回 Ok 后结果走 WM_COPYDATA。
+fn run_everything_legacy_query(
+    ev: usize,
+    reply_hwnd: usize,
+    reply_msg: u32,
+    query: &str,
+    max_results: usize,
+) -> Result<(), String> {
+    if ev == 0 {
+        return Err("未检测到 Everything，请先启动 Everything".to_string());
+    }
+    let req = build_everything_query(
+        reply_hwnd as u32,
+        reply_msg,
+        clamp_max_results(max_results) as u32,
+        query,
+    );
+    let mut cds = COPYDATASTRUCT {
+        dwData: 2usize, // EVERYTHING_IPC_COPYDATAQUERYW
+        cbData: req.len() as u32,
+        lpData: req.as_ptr() as *mut std::ffi::c_void,
+    };
+    let mut result: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            ev as HWND,
+            WM_COPYDATA,
+            reply_hwnd as WPARAM,
+            &mut cds as *mut COPYDATASTRUCT as LPARAM,
+            SMTO_ABORTIFHUNG,
+            1200,
+            &mut result,
+        )
+    };
+    if ok == 0 {
+        Err("Everything 未响应，请检查 Everything 是否正常运行".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// 为 Everything 模式并行启动 Arke 拼音召回：仅当 Arke 命名管道可用时启用，
+/// 不新起 CLI 进程；超时或不可用直接丢弃，不拖慢 Everything 主结果。
+fn spawn_arke_pinyin_recall(
+    arke_exe: &Option<PathBuf>,
+    query: &str,
+) -> Option<std::sync::mpsc::Receiver<Vec<ScoredItem>>> {
+    if arke_exe.is_none() {
+        return None;
+    }
+    if !query::is_ascii_alnum(query) || !(2..=8).contains(&query.chars().count()) {
+        return None;
+    }
+    let pipe = arke_pipe_name()?;
+    let q = query.to_string();
+    let limit = if q.chars().count() <= 2 { 700 } else { 300 };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let request = build_arke_request(&q, limit);
+        let items = match run_arke_pipe_search(&pipe, &request, limit) {
+            Some(Ok(v)) => v,
+            _ => Vec::new(),
+        };
+        let _ = tx.send(items);
+    });
+    Some(rx)
+}
+
+/// Everything 查询管线：优先 Everything 1.5 SDK3 命名管道（后台线程、支持多查询合并），
+/// 不可用时回退旧版 WM_COPYDATA（同样在 worker 线程执行）。
+fn run_everything_search_job(
+    job: &SearchJob,
+    ev: usize,
+    reply_hwnd: usize,
+    reply_msg: u32,
+    fallback_arke: &Option<PathBuf>,
+    arke_exe: &Option<PathBuf>,
+) -> Option<Result<Vec<ScoredItem>, String>> {
+    let q = job.query.trim();
+    let want = clamp_max_results(job.max_results);
+    let mut queries: Vec<(String, usize)> = vec![(
+        q.to_string(),
+        file_pool_limit(want, 2000),
+    )];
+    if let Some(pattern) = query::acronym_wildcard(q) {
+        queries.push((pattern, want.saturating_mul(4).clamp(60, MAX_RESULTS_LIMIT)));
+    }
+    // Arke 拼音召回与 Everything 主查询并行；只等待很短的预算，慢查询不阻塞主结果展示。
+    let recall_budget = if q.chars().count() >= 3 {
+        PINYIN_RECALL_WAIT_LONG_MS
+    } else {
+        PINYIN_RECALL_WAIT_SHORT_MS
+    };
+    let pinyin_rx = spawn_arke_pinyin_recall(arke_exe, q);
+    let mut sdk_err: Option<String> = None;
+    if let Some(res) = everything::search_queries(&queries) {
+        match res {
+            Ok(hits) => {
+                let mut items: Vec<ScoredItem> = hits
+                    .into_iter()
+                    .filter_map(everything_hit_to_scored)
+                    .collect();
+                if let Some(rx) = pinyin_rx {
+                    if let Ok(extra) =
+                        rx.recv_timeout(std::time::Duration::from_millis(recall_budget))
+                    {
+                        items.extend(extra);
+                    }
+                }
+                return Some(Ok(items));
+            }
+            Err(msg) => sdk_err = Some(msg),
+        }
+    }
+    // SDK3 不可用或失败：回退旧版 WM_COPYDATA（只查询原串；通配缩写仅 SDK3/Arke 管线支持）。
+    // 旧版 Everything 不支持拼音，先把并行的 Arke 拼音召回结果按 reply_msg 缓存，
+    // 等主线程处理 WM_COPYDATA 回复时一并重排。
+    // 注意：Everything 的回复可能在 SendMessageTimeout 返回之后才异步送达主线程，
+    // 因此成功发出查询后不能清缓存，只能由 handle_everything_reply 按 reply_msg 取走。
+    if let Ok(mut slot) = LEGACY_PINYIN_EXTRAS.lock() {
+        *slot = None;
+    }
+    if let Some(rx) = pinyin_rx {
+        let extras = rx
+            .recv_timeout(std::time::Duration::from_millis(recall_budget))
+            .unwrap_or_default();
+        if !extras.is_empty() {
+            if let Ok(mut slot) = LEGACY_PINYIN_EXTRAS.lock() {
+                *slot = Some((reply_msg, extras));
+            }
+        }
+    }
+    match run_everything_legacy_query(ev, reply_hwnd, reply_msg, q, job.max_results) {
+        Ok(()) => None,
+        Err(legacy_err) => {
+            if let Ok(mut slot) = LEGACY_PINYIN_EXTRAS.lock() {
+                if slot.as_ref().map(|(m, _)| *m) == Some(reply_msg) {
+                    *slot = None;
+                }
+            }
+            if let Some(exe) = fallback_arke {
+                if let Some(res) = run_arke_search_job(job, exe) {
+                    return Some(res);
+                }
+                return None;
+            }
+            let msg = match sdk_err {
+                Some(se) => format!("{legacy_err}（SDK3：{se}）"),
+                None => legacy_err,
+            };
+            Some(Err(msg))
+        }
+    }
+}
+
+fn spawn_search_job(hwnd: HWND, gen: u32, exe_query: &str, max_results: usize, task: SearchTask) {
+    SEARCH_LATEST_GEN.store(gen, Ordering::SeqCst);
+    if let Ok(mut q) = SEARCH_QUEUE.lock() {
+        q.push_back(SearchJob {
+            hwnd: hwnd as usize,
+            gen,
+            query: exe_query.to_string(),
+            max_results,
+            task,
+        });
+        SEARCH_CV.notify_one();
+        ensure_search_worker();
+    }
+}
+
+fn spawn_arke_search(hwnd: HWND, gen: u32, exe: &Path, query: &str, max_results: usize) {
+    spawn_search_job(
+        hwnd,
+        gen,
+        query,
+        max_results,
+        SearchTask::Arke {
+            exe: exe.to_path_buf(),
+        },
+    );
+}
+
+fn start_everything_search(
+    app: &mut App,
+    ev: HWND,
+    query: &str,
+    fallback_arke: Option<PathBuf>,
+    arke_exe: Option<PathBuf>,
+) {
+    app.file_seq = app.file_seq.wrapping_add(1) & 0x3fff;
+    if app.file_seq == 0 {
+        app.file_seq = 1;
+    }
+    let reply_msg = 0x5100u32 | app.file_seq as u32;
+    // 先登记待收回复号：旧版 Everything 可能在 SendMessageTimeoutW 返回前就回投 WM_COPYDATA。
+    app.file_expected = reply_msg;
+    spawn_search_job(
+        app.hwnd,
+        app.file_gen,
+        query,
+        app.max_results,
+        SearchTask::Everything {
+            ev: ev as usize,
+            reply_hwnd: app.hwnd as usize,
+            reply_msg,
+            fallback_arke,
+            arke_exe,
+        },
+    );
+}
+
+/// 防抖定时器到点后按当前配置真正发起后台查询。
+unsafe fn dispatch_file_search(app: &mut App, query: &str) {
+    let q = query.trim();
+    if q.is_empty() || app.search_mode != SearchMode::Files {
+        return;
+    }
+    match app.file_backend {
+        FileBackend::Arke => {
+            if let Some(exe) = find_arke_exe(&app.arke_path) {
+                spawn_arke_search(app.hwnd, app.file_gen, &exe, q, app.max_results);
+            }
+        }
+        FileBackend::Everything => {
+            let ev = find_everything_window();
+            if !ev.is_null() {
+                let arke_exe = find_arke_exe(&app.arke_path);
+                start_everything_search(app, ev, q, None, arke_exe);
+            } else {
+                show_list_placeholder(app, "未检测到 Everything，请先启动 Everything");
+            }
+        }
+        FileBackend::Auto => {
+            let ev = find_everything_window();
+            let arke_exe = find_arke_exe(&app.arke_path);
+            if !ev.is_null() {
+                start_everything_search(app, ev, q, arke_exe.clone(), arke_exe);
+            } else if let Some(exe) = arke_exe {
+                spawn_arke_search(app.hwnd, app.file_gen, &exe, q, app.max_results);
+            } else {
+                show_list_placeholder(app, "未检测到 Everything 或 Arke，请启动其一");
+            }
+        }
+    }
+}
+
+/// 拼装 Everything 旧版 QUERYW 请求（5 个 DWORD + UTF-16 搜索串 + NUL）。
+fn build_everything_query(reply_hwnd: u32, reply_msg: u32, max_results: u32, query: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(20 + (query.len() + 1) * 2);
+    for v in [reply_hwnd, reply_msg, 0u32, 0u32, max_results] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for u in query.encode_utf16() {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    if end > bytes.len() {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+    ]))
+}
+
+fn read_wide_null(bytes: &[u8], off: usize) -> String {
+    if off >= bytes.len() {
+        return String::new();
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let mut i = off;
+    while i + 1 < bytes.len() {
+        let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        i += 2;
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn join_everything_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        return name.to_string();
+    }
+    if name.is_empty() {
+        return path.to_string();
+    }
+    if path.ends_with('\\') || path.ends_with('/') {
+        format!("{path}{name}")
+    } else {
+        format!("{path}\\{name}")
+    }
+}
+
+/// 解析 Everything LISTW 回复（7 个 DWORD 头 + numitems × 12 字节项 + 相对偏移的 UTF-16 串）。
+fn parse_everything_list(bytes: &[u8], max_results: usize) -> Vec<ScoredItem> {
+    if bytes.len() < 28 {
+        return Vec::new();
+    }
+    let num_items = read_u32_le(bytes, 20).unwrap_or(0) as usize;
+    let available = (bytes.len() - 28) / 12;
+    let count = num_items.min(available).min(max_results);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 28 + i * 12;
+        let flags = read_u32_le(bytes, off).unwrap_or(0);
+        let name_off = read_u32_le(bytes, off + 4).unwrap_or(0) as usize;
+        let path_off = read_u32_le(bytes, off + 8).unwrap_or(0) as usize;
+        let name = read_wide_null(bytes, name_off);
+        let path = read_wide_null(bytes, path_off);
+        let full = join_everything_path(&path, &name);
+        if full.is_empty() {
+            continue;
+        }
+        let display = if name.is_empty() {
+            full.clone()
+        } else {
+            name
+        };
+        let item = Item {
+            fact: Fact {
+                id: ItemId(format!("everything:{full}")),
+                kind: EntryKind::File,
+                name: display,
+                target: full,
+                source: "Everything".to_string(),
+                keywords: Vec::new(),
+            },
+            annotation: Default::default(),
+        };
+        out.push(ScoredItem { item, score: 0 });
+        let _ = flags;
+    }
+    out
+}
+
+/// 解析收到的 Everything 旧版回复并刷新列表（重排与 Arke 共用同一匹配规则）。
+unsafe fn handle_everything_reply(app: &mut App, cds: &COPYDATASTRUCT) {
+    let reply = cds.dwData as u32;
+    if app.file_expected == 0 || reply != app.file_expected {
+        return;
+    }
+    app.file_expected = 0;
+    let mut results = if cds.lpData.is_null() || cds.cbData < 28 {
+        Vec::new()
+    } else {
+        let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+        parse_everything_list(bytes, file_pool_limit(app.max_results, MAX_RESULTS_LIMIT))
+    };
+    if let Ok(mut slot) = LEGACY_PINYIN_EXTRAS.lock() {
+        if slot.as_ref().map(|(m, _)| *m) == Some(reply) {
+            if let Some((_, extras)) = slot.take() {
+                results.extend(extras);
+            }
+        }
+    }
+    let q = edit_query(app.edit);
+    populate_file_results(app, &q, results, Some("未找到匹配的文件"));
+}
+
+/// 用统一管道重建结果列表（普通模式与本地文件模式共用）：一次性生成虚拟列表行缓存，
+/// 不再操作任何原生 ListBox；图标只查缓存，缺的后台补齐。
+unsafe fn populate_results(app: &mut App, results: Vec<ScoredItem>, empty_text: Option<&str>) {
+    // 若新结果的首项与当前预览一致，保留预览内容，只重绘列表区域，
+    // 避免连续输入/前缀中间结果导致预览面板反复清空与重新加载。
+    let new_top_target = results
+        .first()
+        .map(|s| s.item.fact.target.clone())
+        .unwrap_or_default();
+    let keep_preview = !new_top_target.is_empty()
+        && app.preview_enabled
+        && app.search_mode == SearchMode::Files
+        && app.preview_path == new_top_target;
+    app.empty_hint_text = empty_text.unwrap_or("").to_string();
+    app.results = results;
+    app.selected_index = 0;
+    app.top_index = 0;
+    app.wheel_accum = 0;
+    app.list_rows = app.results.iter().map(build_list_row).collect();
+    app.row_icon_keys = app.results.iter().map(|s| item_icon_key(&s.item)).collect();
+    app.icon_gen = app.icon_gen.wrapping_add(1);
+    ICON_LATEST_GEN.store(app.icon_gen, Ordering::SeqCst);
+    app.icon_store.advance_generation();
+    app.icons = vec![None; app.results.len()];
+    // 只为当前可见区（上下带少量预取）加载图标，避免结果很多时一次性占用大量句柄。
+    ensure_visible_icons(app);
+    if !keep_preview {
+        clear_preview(app);
+    }
+    if !app.hwnd.is_null() {
+        if keep_preview {
+            invalidate_list_region(app);
+        } else {
+            // 只重绘结果列表、预览面板与页脚，不再整窗重绘（旧版亚克力下整窗重绘成本高）。
+            invalidate_results_regions(app);
+            if app.preview_enabled
+                && app.search_mode == SearchMode::Files
+                && !app.results.is_empty()
+            {
+                schedule_preview(app.hwnd);
+            }
+        }
+    }
+}
+
+/// 文件结果排序选项的展示名（列表标题栏按钮 / 弹出菜单共用）。
+fn file_sort_label(sort: FileSort) -> &'static str {
+    match sort {
+        FileSort::Relevance => "相关度",
+        FileSort::Name => "名称",
+        FileSort::Modified => "修改日期",
+        FileSort::Created => "创建日期",
+        FileSort::Size => "大小",
+    }
+}
+
+const FILE_SORT_OPTIONS: [(FileSort, &str); 5] = [
+    (FileSort::Relevance, "相关度（默认）"),
+    (FileSort::Name, "名称（A→Z）"),
+    (FileSort::Modified, "修改日期（新→旧）"),
+    (FileSort::Created, "创建日期（新→旧）"),
+    (FileSort::Size, "大小（大→小）"),
+];
+
+/// 文件结果按用户选择的排序方式原地重排。
+/// 相关度由统一匹配器负责，这里保持原顺序；其他排序只读取一次元数据并在稳定排序中比较，
+/// 避免在比较器里反复 stat 造成 O(n log n) 次磁盘访问。
+fn sort_file_results(results: &mut Vec<ScoredItem>, sort: FileSort) {
+    if sort == FileSort::Relevance || results.len() < 2 {
+        return;
+    }
+    struct SortKey {
+        item: ScoredItem,
+        name_lc: String,
+        name_len: usize,
+        target_lc: String,
+        modified: SystemTime,
+        created: SystemTime,
+        size: u64,
+    }
+    let need_meta = matches!(sort, FileSort::Modified | FileSort::Created | FileSort::Size);
+    let mut keyed: Vec<SortKey> = results
+        .drain(..)
+        .map(|item| {
+            let target = item.item.fact.target.trim().to_string();
+            let meta = if need_meta {
+                std::fs::metadata(&target).ok()
+            } else {
+                None
+            };
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let created = meta
+                .as_ref()
+                .and_then(|m| m.created().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let name_lc = item.item.display_name().to_lowercase();
+            let name_len = name_lc.chars().count();
+            let target_lc = target.to_lowercase();
+            SortKey {
+                item,
+                name_lc,
+                name_len,
+                target_lc,
+                modified,
+                created,
+                size,
+            }
+        })
+        .collect();
+    match sort {
+        FileSort::Name => keyed.sort_by(|a, b| {
+            a.name_lc
+                .cmp(&b.name_lc)
+                .then_with(|| a.name_len.cmp(&b.name_len))
+                .then_with(|| a.target_lc.cmp(&b.target_lc))
+        }),
+        FileSort::Modified => keyed.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.name_lc.cmp(&b.name_lc))
+                .then_with(|| a.target_lc.cmp(&b.target_lc))
+        }),
+        FileSort::Created => keyed.sort_by(|a, b| {
+            b.created
+                .cmp(&a.created)
+                .then_with(|| a.name_lc.cmp(&b.name_lc))
+                .then_with(|| a.target_lc.cmp(&b.target_lc))
+        }),
+        FileSort::Size => keyed.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| a.name_lc.cmp(&b.name_lc))
+                .then_with(|| a.target_lc.cmp(&b.target_lc))
+        }),
+        FileSort::Relevance => {}
+    }
+    *results = keyed.into_iter().map(|k| k.item).collect();
+}
+
+/// 把文件排序选择写回 config.toml（保留其他设置；解析失败时不覆盖用户配置）。
+fn persist_file_sort(sort: FileSort) {
+    let path = ql_data_dir().join("config.toml");
+    if let Ok(mut cfg) = Config::load(&path) {
+        if cfg.search.file_sort != sort {
+            cfg.search.file_sort = sort;
+            let _ = cfg.save(&path);
+        }
+    }
+}
+
+unsafe fn show_file_sort_menu(hwnd: HWND, app: &mut App) {
+    let menu = OwnedMenu::from_raw(CreatePopupMenu());
+    if menu.raw().is_null() {
+        return;
+    }
+    for (i, (sort, label)) in FILE_SORT_OPTIONS.iter().enumerate() {
+        let w = wide(label);
+        AppendMenuW(
+            menu.raw(),
+            MF_STRING | if app.file_sort == *sort { MF_CHECKED } else { 0 },
+            IDM_SORT_BASE + i,
+            w.as_ptr(),
+        );
+    }
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenuEx(
+        menu.raw(),
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y + px(app.dpi, 6.0),
+        hwnd,
+        ptr::null(),
+    );
+    drop(menu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    let chosen = FILE_SORT_OPTIONS
+        .iter()
+        .enumerate()
+        .find(|(i, _)| IDM_SORT_BASE + *i == cmd as usize)
+        .map(|(_, (sort, _))| *sort);
+    if let Some(sort) = chosen {
+        if sort != app.file_sort {
+            app.file_sort = sort;
+            persist_file_sort(sort);
+            let q = edit_query(app.edit);
+            refresh_file_list(app, &q);
+            invalidate_list_region(app);
+        }
+    }
+}
+
+/// 本地文件结果统一收口：后端（Arke / Everything）命中 + Catalog 中匹配的快捷方式。
+///
+/// 文件后端对英文缩写/中文拼音的支持各不相同（Everything 无拼音、短缩写召回受通配符限制），
+/// 把开始菜单/桌面扫描到的快捷方式按同一套名称匹配规则并入文件模式结果，
+/// 可确保 `ps` 能直接看到 Photoshop 快捷方式、`wx` 能直接看到微信快捷方式。
+/// 快捷方式在文件模式下按本地文件展示（预览/打开的路径就是 `.lnk` 本身）。
+unsafe fn populate_file_results(
+    app: &mut App,
+    query: &str,
+    backend: Vec<ScoredItem>,
+    empty_text: Option<&str>,
+) {
+    let q = query.trim();
+    let mut candidates: Vec<ScoredItem> = Vec::new();
+    // 带通配符/Everything 语法的查询保留后端原始相关性，不混入按应用规则召回的快捷方式。
+    if !q.is_empty() && !query::is_file_syntax_query(q) {
+        let catalog_cap = file_pool_limit(app.max_results, MAX_RESULTS_LIMIT).max(60).min(MAX_RESULTS_LIMIT);
+        for mut s in app.catalog.search(q) {
+            if s.item.fact.kind != EntryKind::Program {
+                continue;
+            }
+            let target = s.item.fact.target.trim().to_string();
+            if target.is_empty() || !Path::new(&target).exists() {
+                continue;
+            }
+            s.item.fact.kind = EntryKind::File;
+            candidates.push(s);
+            if candidates.len() >= catalog_cap {
+                break;
+            }
+        }
+    }
+    candidates.extend(backend);
+    // 单一排序器：快捷方式与后端候选在同一池里统一打分、去重、排序、截断。
+    // 非相关度排序必须先对完整候选池排序再截断，否则 max_results=30 时只能对前 30 条按日期重排，
+    // 拿不到全局最新/最大/按名称最靠前的结果。
+    let combined = if app.file_sort == FileSort::Relevance {
+        query::rerank_file_candidates(candidates, q, app.max_results)
+    } else {
+        let pool_len = candidates.len().max(1);
+        let mut all = query::rerank_file_candidates(candidates, q, pool_len);
+        sort_file_results(&mut all, app.file_sort);
+        all.truncate(app.max_results);
+        all
+    };
+    let empty = combined.is_empty();
+    populate_results(
+        app,
+        combined,
+        if empty { empty_text } else { None },
+    );
+}
+
+/// 搜索进行中的占位提示：仅在当前没有结果时更新提示文字，保留已有结果避免逐键清空闪烁。
+unsafe fn show_list_placeholder(app: &mut App, text: &str) {
+    app.empty_hint_text = text.to_string();
+    if app.results.is_empty() && !app.hwnd.is_null() {
+        invalidate_list_region(app);
+    }
+}
+
+// ======================= 本地文件轻量预览 =======================
+
+unsafe fn clear_preview(app: &mut App) {
+    if !app.hwnd.is_null() {
+        KillTimer(app.hwnd, TIMER_PREVIEW);
+    }
+    let old = std::mem::replace(&mut app.preview_content, PreviewContent::None);
+    drop(old);
+    app.preview_path.clear();
+    app.preview_title.clear();
+    app.preview_meta.clear();
+    app.preview_seq = app.preview_seq.wrapping_add(1);
+    PREVIEW_LATEST_SEQ.store(app.preview_seq, Ordering::SeqCst);
+}
+
+unsafe fn schedule_preview(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    KillTimer(hwnd, TIMER_PREVIEW);
+    SetTimer(hwnd, TIMER_PREVIEW, PREVIEW_DEBOUNCE_MS, None);
+}
+
+/// 当前选中项若是本地文件，返回 (完整路径, 显示名)。
+unsafe fn selected_preview_target(app: &App) -> Option<(String, String)> {
+    if !app.preview_enabled || app.search_mode != SearchMode::Files || app.results.is_empty() {
+        return None;
+    }
+    let idx = selected_result_index(app)?;
+    let item = &app.results.get(idx)?.item;
+    if item.fact.kind != EntryKind::File {
+        return None;
+    }
+    let target = item.fact.target.trim().to_string();
+    if target.is_empty() {
+        return None;
+    }
+    Some((target, item.display_name().to_string()))
+}
+
+unsafe fn start_preview(hwnd: HWND, app: &mut App) {
+    KillTimer(hwnd, TIMER_PREVIEW);
+    let Some((path, title)) = selected_preview_target(app) else {
+        let old = std::mem::replace(&mut app.preview_content, PreviewContent::None);
+        drop(old);
+        app.preview_path.clear();
+        app.preview_title.clear();
+        app.preview_meta.clear();
+        invalidate_preview_region(app);
+        return;
+    };
+    if app.preview_path == path && !matches!(app.preview_content, PreviewContent::None) {
+        return;
+    }
+    let old = std::mem::replace(&mut app.preview_content, PreviewContent::Loading);
+    drop(old);
+    app.preview_seq = app.preview_seq.wrapping_add(1);
+    let seq = app.preview_seq;
+    PREVIEW_LATEST_SEQ.store(seq, Ordering::SeqCst);
+    app.preview_path = path.clone();
+    app.preview_title = title.clone();
+    app.preview_meta.clear();
+    invalidate_preview_region(app);
+    spawn_preview(hwnd, seq, path, title);
+}
+
+struct PreviewJob {
+    hwnd: usize,
+    seq: u32,
+    path: String,
+    title: String,
+}
+
+static PREVIEW_QUEUE: Mutex<VecDeque<PreviewJob>> = Mutex::new(VecDeque::new());
+static PREVIEW_CV: Condvar = Condvar::new();
+static PREVIEW_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static PREVIEW_LATEST_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn ensure_preview_worker() {
+    if PREVIEW_WORKER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        std::thread::spawn(preview_worker_loop);
+    }
+}
+
+fn preview_worker_loop() {
+    loop {
+        let job = {
+            let mut q = match PREVIEW_QUEUE.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(job) = q.pop_front() {
+                    break job;
+                }
+                q = match PREVIEW_CV.wait(q) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        if job.seq != PREVIEW_LATEST_SEQ.load(Ordering::SeqCst) {
+            continue;
+        }
+        let (meta, content) = build_preview(&job.path);
+        if job.seq != PREVIEW_LATEST_SEQ.load(Ordering::SeqCst) {
+            drop(content);
+            continue;
+        }
+        let result = Box::new(PreviewResult {
+            seq: job.seq,
+            path: job.path,
+            title: job.title,
+            meta,
+            content,
+        });
+        let ptr = Box::into_raw(result) as usize;
+        unsafe {
+            if PostMessageW(job.hwnd as HWND, WM_APP_PREVIEW, 0, ptr as LPARAM) == 0 {
+                drop(Box::from_raw(ptr as *mut PreviewResult));
+            }
+        }
+    }
+}
+
+fn spawn_preview(hwnd: HWND, seq: u32, path: String, title: String) {
+    PREVIEW_LATEST_SEQ.store(seq, Ordering::SeqCst);
+    if let Ok(mut q) = PREVIEW_QUEUE.lock() {
+        // 队列里只保留最新一个待处理预览请求，旧请求直接作废
+        q.clear();
+        q.push_back(PreviewJob {
+            hwnd: hwnd as usize,
+            seq,
+            path,
+            title,
+        });
+        PREVIEW_CV.notify_one();
+        ensure_preview_worker();
+    }
+}
+
+unsafe fn handle_preview_result(lparam: LPARAM) {
+    if lparam == 0 {
+        return;
+    }
+    let res = Box::from_raw(lparam as *mut PreviewResult);
+    let PreviewResult {
+        seq,
+        path,
+        title,
+        meta,
+        content,
+    } = *res;
+    let app = APP_PTR as *mut App;
+    if app.is_null() {
+        drop(content);
+        return;
+    }
+    let a = &mut *app;
+    let accept = a.search_mode == SearchMode::Files
+        && a.preview_enabled
+        && seq == a.preview_seq
+        && path == a.preview_path;
+    if accept {
+        let old = std::mem::replace(&mut a.preview_content, content);
+        drop(old);
+        a.preview_title = title;
+        a.preview_meta = meta;
+        invalidate_preview_region(a);
+    } else {
+        drop(content);
+    }
+}
+
+/// 右侧面板是否显示：两种模式通用（应用/网址显示详情，本地文件显示预览）。
+fn preview_enabled_for(app: &App) -> bool {
+    app.preview_enabled
+}
+
+fn selected_result_index(app: &App) -> Option<usize> {
+    if app.results.is_empty() {
+        return None;
+    }
+    Some(app.selected_index.min(app.results.len() - 1))
+}
+
+/// 右侧面板矩形：从统一布局模型取（默认宽 308，可拖动 264–420，且不超过窗口 55%）。
+fn preview_panel_rect(w: i32, h: i32, dpi: u32, panel_width: f32) -> RECT {
+    MainLayout::compute_geometry(w, h, dpi, true, panel_width, true)
+        .preview
+        .unwrap_or(RECT { left: 0, top: 0, right: 0, bottom: 0 })
+}
+
+/// 分界线命中区：列表与预览卡片之间 16px 宽的把手区域。
+fn panel_divider_hit(app: &App, w: i32, h: i32, dpi: u32, pt: &POINT) -> bool {
+    if !preview_enabled_for(app) {
+        return false;
+    }
+    let l = MainLayout::compute(app, w, h, dpi);
+    point_in_rect(pt, &l.splitter)
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_age(modified: Option<SystemTime>) -> String {
+    let Some(t) = modified else {
+        return String::new();
+    };
+    let Ok(d) = SystemTime::now().duration_since(t) else {
+        return "刚刚修改".to_string();
+    };
+    let secs = d.as_secs();
+    if secs < 60 {
+        "刚刚修改".to_string()
+    } else if secs < 3600 {
+        format!("{} 分钟前修改", secs / 60)
+    } else if secs < 86400 {
+        format!("{} 小时前修改", secs / 3600)
+    } else if secs < 86400 * 30 {
+        format!("{} 天前修改", secs / 86400)
+    } else {
+        format!("{} 个月前修改", secs / (86400 * 30))
+    }
+}
+
+unsafe fn ansi_bytes_to_string(bytes: &[u8]) -> String {
+    let k = GetModuleHandleW(wide("kernel32.dll").as_ptr());
+    if k.is_null() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let Some(proc_addr) = GetProcAddress(k, b"MultiByteToWideChar\0".as_ptr()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let func: unsafe extern "system" fn(
+        u32,
+        u32,
+        *const u8,
+        i32,
+        *mut u16,
+        i32,
+    ) -> i32 = std::mem::transmute(proc_addr);
+    let n = func(0, 0, bytes.as_ptr(), bytes.len() as i32, ptr::null_mut(), 0);
+    if n <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut buf = vec![0u16; n as usize];
+    let got = func(0, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n);
+    if got <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&buf[..got as usize])
+}
+
+fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
+    let len = bytes.len() / 2;
+    let mut units = Vec::with_capacity(len);
+    for i in 0..len {
+        let a = bytes[i * 2];
+        let b = bytes[i * 2 + 1];
+        units.push(if big_endian {
+            u16::from_be_bytes([a, b])
+        } else {
+            u16::from_le_bytes([a, b])
+        });
+    }
+    String::from_utf16_lossy(&units)
+}
+
+unsafe fn decode_text_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&bytes[2..], false);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&bytes[2..], true);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => ansi_bytes_to_string(bytes),
+    }
+}
+
+fn looks_probably_text(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return true;
+    }
+    if bytes.is_empty() {
+        return true;
+    }
+    let sample = &bytes[..bytes.len().min(2048)];
+    if sample.contains(&0) {
+        return false;
+    }
+    let bad = sample
+        .iter()
+        .filter(|&&b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t' && b != 0x0c)
+        .count();
+    bad * 5 < sample.len()
+}
+
+fn decode_preview_text(bytes: &[u8]) -> String {
+    let mut text = unsafe { decode_text_bytes(bytes) };
+    text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let max_chars = 6000usize;
+    if text.chars().count() > max_chars {
+        let cut: String = text.chars().take(max_chars).collect();
+        text = format!("{cut}\n\n…（内容较长，仅预览前 {max_chars} 字）");
+    }
+    text
+}
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    version: u32,
+    debug_event_callback: *mut std::ffi::c_void,
+    debug_event_hook: *mut std::ffi::c_void,
+    suppress_background_thread: u32,
+    suppress_external_codecs: u32,
+}
+
+type GdiplusStartupFn = unsafe extern "system" fn(
+    *mut usize,
+    *const GdiplusStartupInput,
+    *mut std::ffi::c_void,
+) -> i32;
+type GdipCreateFromFileFn =
+    unsafe extern "system" fn(*const u16, *mut *mut std::ffi::c_void) -> i32;
+type GdipGetDimFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32;
+type GdipGetThumbFn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    i32,
+    i32,
+    *mut *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+) -> i32;
+type GdipCreateHbmFn =
+    unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void, u32) -> i32;
+type GdipDisposeFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+type GdiplusShutdownFn = unsafe extern "system" fn(usize);
+
+/// gdiplus.dll 与 GDI+ 初始化都是进程级单例：只加载一次、只 Startup 一次，
+/// 不再在每次图片预览时重复 LoadLibraryW 导致模块引用计数失衡。
+/// 单例持有至进程退出，由操作系统统一回收，期间不会重复增加引用计数。
+struct GdiplusApi {
+    _module: OwnedModule,
+    token: usize,
+    create_from_file: GdipCreateFromFileFn,
+    get_width: GdipGetDimFn,
+    get_height: GdipGetDimFn,
+    get_thumbnail: GdipGetThumbFn,
+    create_hbitmap: GdipCreateHbmFn,
+    dispose: GdipDisposeFn,
+    shutdown: GdiplusShutdownFn,
+}
+
+unsafe impl Send for GdiplusApi {}
+unsafe impl Sync for GdiplusApi {}
+
+impl Drop for GdiplusApi {
+    fn drop(&mut self) {
+        // 进程退出时释放；正常路径下 GDI+ 对象已全部 Dispose。
+        if self.token != 0 {
+            unsafe {
+                (self.shutdown)(self.token);
+            }
+            self.token = 0;
+        }
+    }
+}
+
+static GDIPLUS: OnceLock<Option<GdiplusApi>> = OnceLock::new();
+
+unsafe fn gdiplus_api() -> Option<&'static GdiplusApi> {
+    GDIPLUS
+        .get_or_init(|| {
+            let module = LoadLibraryW(wide("gdiplus.dll").as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let module = OwnedModule::from_raw(module as isize);
+            let raw = module.raw();
+            macro_rules! proc {
+                ($name:literal, $ty:ty) => {{
+                    let Some(p) = GetProcAddress(raw as _, $name.as_ptr()) else {
+                        return None;
+                    };
+                    std::mem::transmute::<_, $ty>(p)
+                }};
+            }
+            let startup: GdiplusStartupFn = proc!(b"GdiplusStartup\0", GdiplusStartupFn);
+            let create_from_file: GdipCreateFromFileFn =
+                proc!(b"GdipCreateBitmapFromFile\0", GdipCreateFromFileFn);
+            let get_width: GdipGetDimFn = proc!(b"GdipGetImageWidth\0", GdipGetDimFn);
+            let get_height: GdipGetDimFn = proc!(b"GdipGetImageHeight\0", GdipGetDimFn);
+            let get_thumbnail: GdipGetThumbFn =
+                proc!(b"GdipGetImageThumbnail\0", GdipGetThumbFn);
+            let create_hbitmap: GdipCreateHbmFn =
+                proc!(b"GdipCreateHBITMAPFromBitmap\0", GdipCreateHbmFn);
+            let dispose: GdipDisposeFn = proc!(b"GdipDisposeImage\0", GdipDisposeFn);
+            let Some(shutdown_ptr) = GetProcAddress(raw as _, b"GdiplusShutdown\0".as_ptr())
+            else {
+                return None;
+            };
+            let shutdown: GdiplusShutdownFn = std::mem::transmute(shutdown_ptr);
+            let input = GdiplusStartupInput {
+                version: 1,
+                debug_event_callback: ptr::null_mut(),
+                debug_event_hook: ptr::null_mut(),
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token: usize = 0;
+            if startup(&mut token, &input, ptr::null_mut()) != 0 {
+                return None;
+            }
+            Some(GdiplusApi {
+                _module: module,
+                token,
+                create_from_file,
+                get_width,
+                get_height,
+                get_thumbnail,
+                create_hbitmap,
+                dispose,
+                shutdown,
+            })
+        })
+        .as_ref()
+}
+
+/// 通过进程级 GDI+ 单例生成图片缩略图；返回的 HBITMAP 由 OwnedBitmap 接管。
+unsafe fn load_image_thumbnail(path: &Path, max_dim: i32) -> Option<(OwnedBitmap, i32, i32)> {
+    let api = gdiplus_api()?;
+    let wpath = wide(&path.to_string_lossy());
+    let mut image: *mut std::ffi::c_void = ptr::null_mut();
+    let mut out: Option<(OwnedBitmap, i32, i32)> = None;
+    if (api.create_from_file)(wpath.as_ptr(), &mut image) == 0 && !image.is_null() {
+        let mut iw = 0u32;
+        let mut ih = 0u32;
+        if (api.get_width)(image, &mut iw) == 0
+            && (api.get_height)(image, &mut ih) == 0
+            && iw > 0
+            && ih > 0
+        {
+            let max_dim = max_dim.max(32);
+            let scale = (max_dim as f32 / iw as f32).min(max_dim as f32 / ih as f32).min(1.0);
+            let tw = ((iw as f32 * scale).round() as i32).max(1);
+            let th = ((ih as f32 * scale).round() as i32).max(1);
+            let mut thumb: *mut std::ffi::c_void = ptr::null_mut();
+            if (api.get_thumbnail)(image, tw, th, &mut thumb, ptr::null_mut(), ptr::null_mut()) == 0
+                && !thumb.is_null()
+            {
+                let mut hbm: *mut std::ffi::c_void = ptr::null_mut();
+                if (api.create_hbitmap)(thumb, &mut hbm, 0xFF24_2120) == 0 && !hbm.is_null() {
+                    out = Some((OwnedBitmap::from_raw(hbm as isize), tw, th));
+                }
+                (api.dispose)(thumb);
+            }
+        }
+        (api.dispose)(image);
+    }
+    out
+}
+
+fn build_preview(path_str: &str) -> (String, PreviewContent) {
+    let path = Path::new(path_str);
+    let md = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                String::new(),
+                PreviewContent::Info("无法读取该文件的信息\n文件可能已被移动或删除".to_string()),
+            );
+        }
+    };
+    let age = format_age(md.modified().ok());
+    let meta = if md.is_dir() {
+        if age.is_empty() {
+            "文件夹".to_string()
+        } else {
+            format!("文件夹 · {age}")
+        }
+    } else {
+        let size = format_size(md.len());
+        if age.is_empty() {
+            size
+        } else {
+            format!("{size} · {age}")
+        }
+    };
+
+    if md.is_dir() {
+        let mut names: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten().take(200) {
+                total += 1;
+                if names.len() < 12 {
+                    let mut name = entry.file_name().to_string_lossy().to_string();
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        name.push('/');
+                    }
+                    names.push(name);
+                }
+            }
+        }
+        let body = if names.is_empty() {
+            "文件夹为空".to_string()
+        } else {
+            let more = if total > names.len() { "\n…" } else { "" };
+            format!(
+                "文件夹内容（最多显示 12 项）：\n\n{}{}",
+                names.join("\n"),
+                more
+            )
+        };
+        return (meta, PreviewContent::Info(body));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_image = matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "ico" | "tif" | "tiff"
+    );
+    if is_image {
+        if let Some((hbmp, w, h)) = unsafe { load_image_thumbnail(path, 480) } {
+            return (
+                format!("{meta} · 图片 {w}×{h}"),
+                PreviewContent::Image { hbmp, w, h },
+            );
+        }
+        // 缩略图失败时仍尝试按文本读取很小文件（例如 SVG/文本式文件），否则显示提示
+        if md.len() > 1024 * 1024 {
+            return (
+                meta,
+                PreviewContent::Info("图片预览加载失败\n按 Enter 使用默认程序打开".to_string()),
+            );
+        }
+    }
+
+    const MAX_READ: u64 = 64 * 1024;
+    let bytes = {
+        use std::io::Read;
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => {
+                return (
+                    meta,
+                    PreviewContent::Info("无法打开文件（可能被占用或无权限）".to_string()),
+                );
+            }
+        };
+        let mut buf = Vec::new();
+        let _ = file.by_ref().take(MAX_READ).read_to_end(&mut buf);
+        buf
+    };
+    if !looks_probably_text(&bytes) {
+        return (
+            meta,
+            PreviewContent::Info("二进制文件，暂不支持内嵌预览\n按 Enter 使用默认程序打开".to_string()),
+        );
+    }
+    let text = decode_preview_text(&bytes);
+    if text.trim().is_empty() {
+        return (meta, PreviewContent::Info("文件内容为空（或仅包含空白）".to_string()));
+    }
+    let mut full = text;
+    if md.len() > MAX_READ {
+        full.push_str("\n\n…（仅预览前 64 KB）");
+    }
+    (meta, PreviewContent::Text(full))
+}
+
+/// 从搜索框读取当前文本。
+unsafe fn edit_query(edit: HWND) -> String {
+    let len = GetWindowTextLengthW(edit);
+    let mut buf = vec![0u16; (len + 1) as usize];
+    GetWindowTextW(edit, buf.as_mut_ptr(), len + 1);
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// 本地文件模式刷新：空输入提示；否则按配置后端挂上统一防抖定时器（Arke / Everything 共用）。
+/// 防抖 + 最长等待调度：平时停顿 45ms 即搜；连续快速输入时最多 160ms 必派发一次，
+/// 保证输入过程中也周期性刷新结果，而不是一直等按键停止。
+unsafe fn schedule_file_search_timer(app: &mut App) {
+    if app.hwnd.is_null() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    app.file_search_last_input = Some(now);
+    if app.file_search_pending_since.is_none() {
+        app.file_search_pending_since = Some(now);
+    }
+    let started = app.file_search_pending_since.unwrap_or(now);
+    let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+    let delay_ms = if elapsed_ms >= FILE_SEARCH_MAX_WAIT_MS {
+        1
+    } else {
+        (FILE_SEARCH_MAX_WAIT_MS - elapsed_ms)
+            .min(FILE_SEARCH_DEBOUNCE_MS as u64)
+            .max(1)
+    };
+    SetTimer(app.hwnd, TIMER_FILE_SEARCH, delay_ms as u32, None);
+}
+
+unsafe fn refresh_file_list(app: &mut App, query: &str) {
+    let q = query.trim();
+    // 每次刷新都让上一次异步结果/旧 CLI 进程失效（Everything 回复号 / 后台查询代际）。
+    app.file_expected = 0;
+    app.file_gen = app.file_gen.wrapping_add(1);
+    SEARCH_LATEST_GEN.store(app.file_gen, Ordering::SeqCst);
+    KillTimer(app.hwnd, TIMER_FILE_SEARCH);
+    if q.is_empty() {
+        app.file_search_pending_since = None;
+        app.file_search_last_input = None;
+        app.file_retry_left = 0;
+        KillTimer(app.hwnd, TIMER_FILE_RETRY);
+        populate_results(app, Vec::new(), Some("输入关键词搜索本地文件"));
+        return;
+    }
+    match app.file_backend {
+        FileBackend::Auto | FileBackend::Everything => {
+            let ev = find_everything_window();
+            if !ev.is_null() {
+                app.file_retry_left = 0;
+                app.file_autostart_attempted = false;
+                KillTimer(app.hwnd, TIMER_FILE_RETRY);
+                show_list_placeholder(app, "正在搜索本地文件…");
+                // 防抖 + 最长等待定时器：查询实际在后台 worker 执行，UI 线程不等待。
+                schedule_file_search_timer(app);
+                return;
+            } else if app.file_retry_left > 0 {
+                // Everything 已拉起，等待其通知窗口出现；定时器会用最新输入重查。
+                // 注意：本函数开头会 KillTimer，继续等待期间必须重新挂上定时器，
+                // 否则用户在启动期间继续输入会把重试链打断，卡在“正在启动 Everything…”。
+                show_list_placeholder(app, "正在启动 Everything…");
+                SetTimer(app.hwnd, TIMER_FILE_RETRY, FILE_RETRY_MS, None);
+                return;
+            } else if app.auto_start_everything
+                && !app.file_autostart_attempted
+                && find_everything_exe(&app.everything_path).is_some()
+            {
+                let exe = find_everything_exe(&app.everything_path).unwrap();
+                app.file_autostart_attempted = true;
+                if start_everything_background(&exe) {
+                    app.file_retry_left = FILE_RETRY_MAX;
+                    show_list_placeholder(app, "正在启动 Everything…");
+                    SetTimer(app.hwnd, TIMER_FILE_RETRY, FILE_RETRY_MS, None);
+                    return;
+                }
+            }
+            if app.file_backend == FileBackend::Everything {
+                let exe_found = find_everything_exe(&app.everything_path).is_some();
+                let msg = if !exe_found {
+                    "未找到 Everything：请安装 Everything 或设置 search.everything_path"
+                } else if !app.auto_start_everything {
+                    "未检测到 Everything：请启动 Everything，或在配置中开启自动启动"
+                } else {
+                    "未检测到 Everything，请先启动 Everything"
+                };
+                populate_results(app, Vec::new(), Some(msg));
+                return;
+            }
+            // auto：Everything 不可用时自动回退 Arke
+            if find_arke_exe(&app.arke_path).is_some() {
+                show_list_placeholder(app, "正在搜索本地文件（Arke）…");
+                schedule_file_search_timer(app);
+                return;
+            }
+            let ev_found = find_everything_exe(&app.everything_path).is_some();
+            let arke_found = find_arke_exe(&app.arke_path).is_some();
+            let msg = if ev_found && arke_found {
+                "Everything 未连接，Arke 未运行；请启动其一（或检查 config.toml 的 search 配置）"
+            } else if ev_found {
+                "Everything 未连接，且未找到 Arke；请启动 Everything"
+            } else if arke_found {
+                "未找到 Everything；Arke 未运行，请先启动 Arke"
+            } else {
+                "未检测到 Everything 或 Arke，请安装其一进行本地文件搜索"
+            };
+            populate_results(app, Vec::new(), Some(msg));
+        }
+        FileBackend::Arke => {
+            if find_arke_exe(&app.arke_path).is_some() {
+                show_list_placeholder(app, "正在搜索本地文件（Arke）…");
+                schedule_file_search_timer(app);
+                return;
+            }
+            let msg = "未找到 Arke：请安装 Arke 或设置 search.arke_path";
+            populate_results(app, Vec::new(), Some(msg));
+        }
+    }
+}
+
+/// 把输入框文本读出，查询 Catalog，刷新结果列表。
+unsafe fn refresh_list(app: &mut App) {
+    let len = GetWindowTextLengthW(app.edit);
+    let query = edit_query(app.edit);
+    // 仅在「空 ↔ 非空」切换时整体重绘搜索框（清掉/恢复手绘占位提示），
+    // 平时逐字输入不再整框重绘，避免闪烁与多余绘制。
+    let now_empty = len == 0;
+    if now_empty != app.prev_empty {
+        app.prev_empty = now_empty;
+        InvalidateRect(app.edit, ptr::null(), 1);
+    }
+    if !app.placeholder.is_null() {
+        let show = now_empty && !app.ime_composing;
+        ShowWindow(
+            app.placeholder,
+            if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
+        );
+        if show {
+            InvalidateRect(app.placeholder, ptr::null(), 0);
+        }
+    }
+
+    SEARCH_LATEST_GEN.store(app.file_gen, Ordering::SeqCst);
+    KillTimer(app.hwnd, TIMER_FILE_SEARCH);
+    if app.search_mode == SearchMode::Files {
+        // 输入法组合期间不发起本地文件搜索；组合结束后由 edit_proc 统一触发一次。
+        if app.ime_composing {
+            return;
+        }
+        refresh_file_list(app, &query);
+        return;
+    }
+
+    let results: Vec<ScoredItem> = app
+        .catalog
+        .search(&query)
+        .into_iter()
+        .take(app.max_results)
+        .collect();
+    let empty = results.is_empty();
+    populate_results(
+        app,
+        results,
+        if empty { Some("未找到匹配项") } else { None },
+    );
+}
+
+/// 切换检索模式（Tab 与顶栏分段按钮共用）：保留关键词，立即重查并刷新占位提示与整窗。
+unsafe fn switch_search_mode(app: &mut App, mode: SearchMode) {
+    if app.search_mode == mode {
+        return;
+    }
+    app.search_mode = mode;
+    app.file_expected = 0;
+    app.file_gen = app.file_gen.wrapping_add(1);
+    app.file_retry_left = 0;
+    app.file_autostart_attempted = false;
+    KillTimer(app.hwnd, TIMER_FILE_RETRY);
+    refresh_list(app);
+    layout_window(app.hwnd, app);
+    // 模式切换后占位文字变化：先重绘编辑框底色清掉旧字，再重绘占位层，避免两层文字叠影
+    if !app.edit.is_null() {
+        InvalidateRect(app.edit, ptr::null(), 1);
+        UpdateWindow(app.edit);
+    }
+    if !app.placeholder.is_null() {
+        InvalidateRect(app.placeholder, ptr::null(), 0);
+        UpdateWindow(app.placeholder);
+    }
+    if !app.hwnd.is_null() {
+        InvalidateRect(app.hwnd, ptr::null(), 1);
+    }
+}
+
+/// 构造资源管理器定位命令。
+/// `/select,` 与路径必须作为两个独立参数传入：如果把 `/select,"path"` 拼成单个参数，
+/// Rust 会把它整体加引号并转义内部引号，explorer.exe/Arke 无法解析，只会打开默认桌面/文档。
+fn explorer_reveal_command(path: &str) -> Command {
+    let mut cmd = Command::new("explorer.exe");
+    cmd.arg("/select,").arg(path);
+    cmd
+}
+
+/// 在资源管理器中定位当前预览文件（预览卡片次按钮）。
+fn reveal_in_explorer(path: &str) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    let _ = explorer_reveal_command(path).spawn();
+}
+
+/// 结果列表矩形：从统一布局模型取（右侧留 16px 给预览卡片与分界线）。
+fn list_rect_for(app: &App, w: i32, h: i32, dpi: u32) -> RECT {
+    MainLayout::compute(app, w, h, dpi).list
+}
+
+unsafe fn client_list_rect(app: &App) -> RECT {
+    let mut rc: RECT = zeroed();
+    GetClientRect(app.hwnd, &mut rc);
+    list_rect_for(app, rc.right, rc.bottom, app.dpi)
+}
+
+/// 只重绘左侧列表区（含列表标题栏与边距）：选中移动、占位提示、图标回填等场景。
+unsafe fn invalidate_list_region(app: &App) {
+    if app.hwnd.is_null() {
+        return;
+    }
+    let mut rc: RECT = zeroed();
+    GetClientRect(app.hwnd, &mut rc);
+    let l = MainLayout::compute(app, rc.right, rc.bottom, app.dpi);
+    let region = if preview_enabled_for(app) {
+        RECT {
+            left: 0,
+            top: px(app.dpi, TOPBAR_H),
+            right: l.splitter.left.max(l.list.right),
+            bottom: l.footer.top,
+        }
+    } else {
+        RECT { left: 0, top: px(app.dpi, TOPBAR_H), right: rc.right, bottom: l.footer.top }
+    };
+    InvalidateRect(app.hwnd, &region, 0);
+}
+
+/// 只重绘右侧预览卡片及其分界线区域。
+unsafe fn invalidate_preview_region(app: &App) {
+    if app.hwnd.is_null() {
+        return;
+    }
+    let mut rc: RECT = zeroed();
+    GetClientRect(app.hwnd, &mut rc);
+    let l = MainLayout::compute(app, rc.right, rc.bottom, app.dpi);
+    if let Some(pr) = l.preview {
+        let hit = RECT {
+            left: (pr.left - px(app.dpi, 16.0)).max(0),
+            top: px(app.dpi, TOPBAR_H),
+            right: rc.right,
+            bottom: l.footer.top,
+        };
+        InvalidateRect(app.hwnd, &hit, 0);
+    }
+}
+
+/// 结果替换时只重绘内容区（列表 + 预览 + 页脚），保留搜索框与窗口背景，不触发整窗重绘。
+unsafe fn invalidate_results_regions(app: &App) {
+    if app.hwnd.is_null() {
+        return;
+    }
+    invalidate_list_region(app);
+    if preview_enabled_for(app) {
+        invalidate_preview_region(app);
+    }
+    let mut rc: RECT = zeroed();
+    GetClientRect(app.hwnd, &mut rc);
+    let l = MainLayout::compute(app, rc.right, rc.bottom, app.dpi);
+    InvalidateRect(app.hwnd, &l.footer, 0);
+}
+
+unsafe fn list_visible_rows(app: &App) -> usize {
+    let r = client_list_rect(app);
+    let row_h = list_row_height(app.dpi, app.show_details).max(1);
+    (((r.bottom - r.top) / row_h).max(1)) as usize
+}
+
+/// 让当前可见区（上下各带少量预取）的图标进入内存；离屏行的 Arc 释放，
+/// 缓存由 IconStore 以固定容量 LRU 持有，句柄峰值与屏幕行数相关而非结果总数。
+unsafe fn visible_icon_range(app: &App) -> (usize, usize) {
+    let len = app.results.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let visible = if app.hwnd.is_null() {
+        8
+    } else {
+        list_visible_rows(app)
+    };
+    let top = app.top_index.min(len.saturating_sub(visible));
+    let start = top.saturating_sub(ICON_PREFETCH_ROWS);
+    let end = (top + visible + ICON_PREFETCH_ROWS).min(len);
+    (start, end)
+}
+
+/// 让当前可见区（上下各带少量预取）的图标进入内存；离屏行的 Arc 释放，
+/// 缓存由 IconStore 以固定容量 LRU 持有，句柄峰值与屏幕行数相关而非结果总数。
+unsafe fn ensure_visible_icons(app: &mut App) {
+    let len = app.results.len();
+    if len == 0 {
+        app.icons.clear();
+        return;
+    }
+    if app.icons.len() != len {
+        app.icons = vec![None; len];
+    }
+    let (start, end) = visible_icon_range(app);
+    for (idx, slot) in app.icons.iter_mut().enumerate() {
+        if idx < start || idx >= end {
+            *slot = None;
+        }
+    }
+    for idx in start..end {
+        if app.icons[idx].is_some() {
+            continue;
+        }
+        let Some(key) = app.row_icon_keys.get(idx).cloned() else {
+            continue;
+        };
+        if let Some(icon) = app.icon_store.get(&key) {
+            app.icons[idx] = Some(icon);
+        } else {
+            request_icon_job(app, &key);
+        }
+    }
+}
+
+unsafe fn list_clamp_state(app: &mut App) {
+    let len = app.results.len();
+    if len == 0 {
+        app.selected_index = 0;
+        app.top_index = 0;
+        return;
+    }
+    app.selected_index = app.selected_index.min(len - 1);
+    let visible = list_visible_rows(app);
+    let max_top = len.saturating_sub(visible);
+    app.top_index = app.top_index.min(max_top);
+}
+
+unsafe fn ensure_selected_visible(app: &mut App) {
+    list_clamp_state(app);
+    if app.results.is_empty() {
+        return;
+    }
+    let visible = list_visible_rows(app);
+    if app.selected_index < app.top_index {
+        app.top_index = app.selected_index;
+    } else if app.selected_index >= app.top_index + visible {
+        app.top_index = app.selected_index + 1 - visible;
+    }
+    let max_top = app.results.len().saturating_sub(visible);
+    app.top_index = app.top_index.min(max_top);
+    ensure_visible_icons(app);
+}
+
+/// 上下方向键移动列表选中项（自绘虚拟列表，不需要任何原生 ListBox 消息）。
+unsafe fn move_selection(app: &mut App, delta: i32) {
+    let len = app.results.len();
+    if len == 0 {
+        return;
+    }
+    let current = app.selected_index.min(len - 1) as i32;
+    let next = (current + delta).clamp(0, len as i32 - 1) as usize;
+    let changed = next != app.selected_index;
+    app.selected_index = next;
+    ensure_selected_visible(app);
+    if changed && !app.hwnd.is_null() {
+        invalidate_list_region(app);
+    }
+}
+
+/// 结果列表行高：开启详情行时每条两行（名称 + 详情，58），关闭时单行紧凑列表（38）。
+fn list_row_height(dpi: u32, show_details: bool) -> i32 {
+    if show_details {
+        px(dpi, 58.0).max(1)
+    } else {
+        px(dpi, 38.0).max(1)
+    }
+}
+
+/// 结果详情行文本：目标（程序/文件路径或网址）+ 用户标签 + 备注，空项省略。
+fn entry_detail_line(fact: &Fact, ann: &Annotation) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let target = fact.target.trim();
+    if !target.is_empty() {
+        parts.push(target.to_string());
+    }
+    if !ann.tags.is_empty() {
+        parts.push(format!("标签：{}", ann.tags.join(", ")));
+    }
+    if let Some(note) = ann.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("备注：{note}"));
+    }
+    parts.join("  ·  ")
+}
+
+/// 接收滚轮增量并立即应用：高精度滚轮/触控板的小增量累加保存，
+/// 满 120 滚 3 行。直接同步滚动并重绘，不再依赖低优先级的 WM_TIMER，
+/// 避免连续滚轮输入时定时器消息被消息队列饿死，导致滚动一段后界面停住不刷新。
+unsafe fn handle_wheel(app: &mut App, delta: i32) {
+    if app.results.is_empty() {
+        app.wheel_accum = 0;
+        return;
+    }
+    app.wheel_accum = app.wheel_accum.saturating_add(delta).clamp(-2400, 2400);
+    let steps = app.wheel_accum / 120;
+    if steps == 0 {
+        return;
+    }
+    // 已到边界也消耗本次步数，避免余量累积导致反向滚动迟钝
+    app.wheel_accum -= steps * 120;
+    let visible = list_visible_rows(app);
+    let max_top = app.results.len().saturating_sub(visible);
+    let cur = app.top_index.min(max_top) as i32;
+    let next = (cur - steps * 3).clamp(0, max_top as i32) as usize;
+    if next == app.top_index && app.selected_index == next {
+        return;
+    }
+    app.top_index = next;
+    // 滚动时让选中项跟随当前可视首行，右侧详情/预览同步刷新，避免滚动后详情停在旧项。
+    app.selected_index = next.min(app.results.len() - 1);
+    ensure_visible_icons(app);
+    if app.hwnd.is_null() {
+        return;
+    }
+    invalidate_list_region(app);
+    if app.preview_enabled && app.search_mode == SearchMode::Files {
+        schedule_preview(app.hwnd);
+    }
+    // 立即绘制列表脏区：连续滚轮事件下也保证每一帧可见刷新。
+    let _ = UpdateWindow(app.hwnd);
+}
+
+/// 鼠标点击命中列表中的哪一行。
+unsafe fn list_row_hit(app: &App, pt: &POINT) -> Option<usize> {
+    if app.results.is_empty() {
+        return None;
+    }
+    let r = client_list_rect(app);
+    if !point_in_rect(pt, &r) {
+        return None;
+    }
+    let row_h = list_row_height(app.dpi, app.show_details).max(1);
+    let row = ((pt.y - r.top) / row_h).max(0) as usize;
+    let visible = list_visible_rows(app);
+    let top = app.top_index.min(app.results.len().saturating_sub(visible));
+    let idx = top + row;
+    if idx < app.results.len() {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// 点选某一行：更新选中并确保可见，搜索框保持焦点。
+unsafe fn select_list_row(app: &mut App, idx: usize) {
+    if app.results.is_empty() {
+        return;
+    }
+    app.selected_index = idx.min(app.results.len() - 1);
+    ensure_selected_visible(app);
+    // 鼠标点选与上下键移动都必须重绘列表；只更新选中状态不重绘会让选中框停在旧行，
+    // 右侧预览虽然已切到新项，左侧仍显示旧选中框（表现为“选中框一直不动”）。
+    invalidate_list_region(app);
+}
+
+/// 启动当前选中条目（未选中时取第一条）；成功后隐藏窗口。
+unsafe fn activate_selection(app: &App) {
+    let Some(idx) = selected_result_index(app) else {
+        return;
+    };
+    let Some(scored) = app.results.get(idx) else {
+        return;
+    };
+    let target = scored.item.fact.target.clone();
+    if launch(&target, scored.item.fact.kind).is_ok() {
+        ShowWindow(app.hwnd, SW_HIDE);
+    }
+}
+
+/// 把窗口激活到前台并把焦点放到搜索框。
+///
+/// 后台进程直接 SetForegroundWindow 会被前台锁拦下（窗口显示了但键盘焦点还在别的程序，
+/// 打字进不了搜索框）。这里用「模拟一次 Alt 键」解锁 + AttachThreadInput 兜底，确保拿到焦点。
+unsafe fn activate_window(hwnd: HWND, edit: HWND) {
+    // 临时把前台锁超时设为 0（允许任意进程切换前台），这是绕过前台锁最可靠的一招；
+    // 配合 AttachThreadInput 与模拟 Alt 键，多尝试几次直到窗口真正成为前台。
+    let mut old_timeout: u32 = 0;
+    let got = SystemParametersInfoW(
+        SPI_GETFOREGROUNDLOCKTIMEOUT,
+        0,
+        &mut old_timeout as *mut u32 as *mut std::ffi::c_void,
+        0,
+    );
+    if got != 0 && old_timeout != 0 {
+        SystemParametersInfoW(
+            SPI_SETFOREGROUNDLOCKTIMEOUT,
+            0,
+            ptr::null_mut(),
+            SPIF_SENDCHANGE,
+        );
+    }
+    LockSetForegroundWindow(LSFW_UNLOCK);
+
+    ShowWindow(hwnd, SW_SHOW);
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE,
+    );
+    BringWindowToTop(hwnd);
+
+    let cur_tid = GetCurrentThreadId();
+    for _ in 0..4 {
+        if GetForegroundWindow() == hwnd {
+            break;
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = GetWindowThreadProcessId(fg, ptr::null_mut());
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        keybd_event(VK_MENU as u8, 0, 0, 0);
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        SwitchToThisWindow(hwnd, 1);
+        SetFocus(edit);
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        // 大多数情况第一次尝试就已拿到前台；成功立即返回，不再空等。
+        if GetForegroundWindow() == hwnd {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    if got != 0 && old_timeout != 0 {
+        SystemParametersInfoW(
+            SPI_SETFOREGROUNDLOCKTIMEOUT,
+            old_timeout,
+            ptr::null_mut(),
+            SPIF_SENDCHANGE,
+        );
+    }
+    SetFocus(edit);
+}
+
+/// 编辑框子类过程：把回车 / 上下 / Esc 从编辑框转发为启动器语义。
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app = APP_PTR as *mut App;
+    if app.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app_ref = &*app;
+    // 输入法组合输入期间隐藏占位提示，避免与 preedit 文字重叠。
+    if msg == WM_IME_STARTCOMPOSITION || msg == WM_IME_ENDCOMPOSITION {
+        if msg == WM_IME_STARTCOMPOSITION {
+            (*app).ime_composing = true;
+        }
+        let res = call_orig_edit(app_ref, hwnd, msg, wparam, lparam);
+        if msg == WM_IME_ENDCOMPOSITION {
+            (*app).ime_composing = false;
+        }
+        // 输入法组合开始/结束时同步刷新列表文字淡化状态
+        if !app_ref.hwnd.is_null() {
+            InvalidateRect(app_ref.hwnd, ptr::null(), 0);
+        }
+        let show = GetWindowTextLengthW(hwnd) == 0 && !(*app).ime_composing;
+        if !app_ref.placeholder.is_null() {
+            ShowWindow(
+                app_ref.placeholder,
+                if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+            if show {
+                InvalidateRect(app_ref.placeholder, ptr::null(), 0);
+            }
+        }
+        // 组合期间 EN_CHANGE 被跳过，组合结束后按最终文本补发一次搜索
+        if msg == WM_IME_ENDCOMPOSITION {
+            refresh_list(&mut *app);
+        }
+        return res;
+    }
+    if msg == WM_KEYDOWN {
+        match wparam as u16 {
+            VK_RETURN => {
+                activate_selection(app_ref);
+                return 0;
+            }
+            VK_DOWN => {
+                move_selection(&mut *app, 1);
+                if app_ref.search_mode == SearchMode::Files && app_ref.preview_enabled {
+                    schedule_preview(app_ref.hwnd);
+                }
+                return 0;
+            }
+            VK_UP => {
+                move_selection(&mut *app, -1);
+                if app_ref.search_mode == SearchMode::Files && app_ref.preview_enabled {
+                    schedule_preview(app_ref.hwnd);
+                }
+                return 0;
+            }
+            0x44 => {
+                // Ctrl+D：切换右侧详情/预览面板显示与隐藏
+                if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+                    (*app).preview_enabled = !(*app).preview_enabled;
+                    if !(*app).preview_enabled {
+                        clear_preview(&mut *app);
+                    } else if (*app).search_mode == SearchMode::Files
+                        && !(*app).results.is_empty()
+                    {
+                        schedule_preview((*app).hwnd);
+                    }
+                    layout_window((*app).hwnd, &*app);
+                    InvalidateRect((*app).hwnd, ptr::null(), 1);
+                    return 0;
+                }
+            }
+            VK_ESCAPE => {
+                // 锁定常显时不隐藏；点「已锁定」按钮解除后才恢复 Esc 隐藏
+                if !app_ref.pinned {
+                    ShowWindow(app_ref.hwnd, SW_HIDE);
+                }
+                return 0;
+            }
+            VK_TAB => {
+                // Tab 在「应用/网址」与「本地文件」检索之间切换，保留已输入的关键词并立即重查
+                let target = if (*app).search_mode == SearchMode::Files {
+                    SearchMode::Normal
+                } else {
+                    SearchMode::Files
+                };
+                switch_search_mode(&mut *app, target);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    if msg == WM_MOUSEWHEEL {
+        // 自绘列表直接接管滚轮：焦点在搜索框时滚轮也滚结果列表，高精度增量累加并同步刷新。
+        let delta = ((wparam >> 16) as u16 as i16) as i32;
+        handle_wheel(&mut *app, delta);
+        return 0;
+    }
+    // 占位提示是叠在编辑框上的独立子窗口；EDIT 在点击定位光标/失焦聚焦/闪烁时会局部重绘，
+    // 部分像素会盖住占位层下方内容，因此这些消息处理完后立刻整块重绘占位层。
+    let res = call_orig_edit(app_ref, hwnd, msg, wparam, lparam);
+    if msg == WM_PAINT
+        || msg == WM_SETFOCUS
+        || msg == WM_KILLFOCUS
+        || msg == WM_LBUTTONDOWN
+        || msg == WM_LBUTTONUP
+        || msg == WM_LBUTTONDBLCLK
+    {
+        if !app_ref.placeholder.is_null() && IsWindowVisible(app_ref.placeholder) != 0 {
+            InvalidateRect(app_ref.placeholder, ptr::null(), 0);
+            UpdateWindow(app_ref.placeholder);
+        }
+    }
+    res
+}
+
+/// 占位提示子类过程：鼠标命中返回 HTTRANSPARENT，让点击穿透到下层编辑框。
+unsafe extern "system" fn placeholder_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return HTTRANSPARENT;
+    }
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    let app = APP_PTR as *mut App;
+    if msg == WM_PAINT {
+        // 自绘占位提示：不画背景（透出下层编辑框），并重置裁剪区，
+        // 避免被局部更新区域裁成一截。
+        let files_mode = !app.is_null() && (*app).search_mode == SearchMode::Files;
+        let mut ps: PAINTSTRUCT = zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_null() {
+            SelectClipRgn(hdc, ptr::null_mut());
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let prev = SelectObject(hdc, FONT_SEARCH as HGDIOBJ);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, COLOR_TEXT3);
+            let txt = wide(if files_mode {
+                "搜索本地文件…（Tab 切回应用/网址）"
+            } else {
+                "搜索应用、网址…（Tab 切到本地文件）"
+            });
+            DrawTextW(
+                hdc,
+                txt.as_ptr(),
+                -1,
+                &mut rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, prev);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if app.is_null() || (*app).placeholder_orig_proc == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    CallWindowProcW(
+        std::mem::transmute::<isize, windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC>(
+            (*app).placeholder_orig_proc,
+        ),
+        hwnd,
+        msg,
+        wparam,
+        lparam,
+    )
+}
+
+#[inline]
+unsafe fn call_orig_edit(
+    app_ref: &App,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    CallWindowProcW(
+        std::mem::transmute::<isize, windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC>(
+            app_ref.edit_orig_proc,
+        ),
+        hwnd,
+        msg,
+        wparam,
+        lparam,
+    )
+}
+
+// ======================= 设置窗口（深色独立窗口 + 自绘控件） =======================
+
+const SET_FOLDER_LIST: i32 = 2101;
+const SET_URL_LIST: i32 = 2102;
+const SET_EVERYTHING_PATH_EDIT: i32 = 2103;
+const SET_ARKE_PATH_EDIT: i32 = 2104;
+const SET_PAGE_COUNT: usize = 4;
+const SET_NAV_TITLES: [&str; SET_PAGE_COUNT] = ["基本设置", "网址书签", "Agent 与网页", "本地搜索"];
+const SET_MOD_LABELS: [&str; 4] = ["Win", "Alt", "Ctrl", "Shift"];
+
+struct SettingsState {
+    main_hwnd: HWND,
+    dpi: u32,
+    page: usize,
+    url_file: String,
+    mods: [bool; 4],
+    start_menu: bool,
+    desktop: bool,
+    extra_folders: Vec<String>,
+    /// 是否在结果列表显示详情第二行。
+    show_details: bool,
+    /// 本地文件模式下是否显示右侧预览面板。
+    show_preview: bool,
+    /// 窗口模糊效果（无玻璃 / 旧版亚克力）。
+    glass: GlassMode,
+    saved_glass: GlassMode,
+    url_entries: Vec<UrlEntry>,
+    urls_sel: Option<usize>,
+    status: String,
+    status_err: bool,
+    // 基本设置页
+    e_key: HWND,
+    e_max: HWND,
+    l_folders: HWND,
+    // Agent 与网页页
+    agent_enabled: bool,
+    // 网址书签页
+    l_urls: HWND,
+    e_url_name: HWND,
+    e_url_url: HWND,
+    e_url_tags: HWND,
+    e_url_note: HWND,
+    // 本地搜索页
+    file_backend: FileBackend,
+    /// 文件排序由主列表标题栏的排序菜单修改；设置页保存时原样保留，避免被默认值覆盖。
+    file_sort: FileSort,
+    auto_start_arke: bool,
+    auto_start_everything: bool,
+    everything_path: String,
+    arke_path: String,
+    e_everything_path: HWND,
+    e_arke_path: HWND,
+}
+
+fn st_rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
+fn ql_data_dir() -> PathBuf {
+    crate::config::data_dir()
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut std::ffi::c_void,
+    cb_data: usize,
+}
+
+/// 旧版亚克力：SetWindowCompositionAttribute（user32 未公开导出，动态取地址）
+/// ACCENT_ENABLE_ACRYLICBLURBEHIND = 4，GradientColor 为 AABBGGRR（深色 #202124、约 80% 不透明度）。
+unsafe fn set_window_accent(hwnd: HWND, state: u32, flags: u32, color: u32) -> bool {
+    let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+    if user32.is_null() {
+        return false;
+    }
+    let Some(proc_addr) = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr())
+    else {
+        return false;
+    };
+    let func: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
+        std::mem::transmute(proc_addr);
+    let mut policy = AccentPolicy {
+        accent_state: state,
+        accent_flags: flags,
+        gradient_color: color,
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    func(hwnd, &mut data) != 0
+}
+
+const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+/// 旧版亚克力叠色：#202124 + Alpha 0xCC（AABBGGRR），固定模糊效果，不提供透明度调节。
+const LEGACY_ACRYLIC_COLOR: u32 = 0xCC24_2120;
+
+/// 清掉所有玻璃相关状态，恢复不透明纯深色窗口。
+unsafe fn clear_glass(hwnd: HWND) {
+    let _ = set_window_accent(hwnd, ACCENT_DISABLED, 0, 0);
+    // 同时清掉旧版本可能残留的 DWM 系统背景（DWMSBT_NONE = 1）
+    let none: i32 = 1;
+    DwmSetWindowAttribute(
+        hwnd,
+        38,
+        &none as *const i32 as *const std::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_LAYERED as isize) != 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+    }
+}
+
+/// 应用窗口模糊效果：
+/// - `GlassMode::None`（默认）：不透明纯深色；
+/// - `GlassMode::LegacyAcrylic`：旧版亚克力模糊（SetWindowCompositionAttribute，
+///   ACCENT_ENABLE_ACRYLICBLURBEHIND），用分层色键把窗口底色镂空露出模糊背景。
+///   系统不支持时自动回退纯深色并返回 false。
+unsafe fn apply_glass_mode(hwnd: HWND, mode: GlassMode) -> bool {
+    clear_glass(hwnd);
+    let ok = match mode {
+        GlassMode::None => true,
+        GlassMode::LegacyAcrylic => {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+            if SetLayeredWindowAttributes(hwnd, COLOR_BG, 0, LWA_COLORKEY) == 0 {
+                false
+            } else {
+                set_window_accent(
+                    hwnd,
+                    ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    2,
+                    LEGACY_ACRYLIC_COLOR,
+                )
+            }
+        }
+    };
+    if !ok {
+        clear_glass(hwnd);
+    }
+    SetWindowPos(
+        hwnd,
+        ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    InvalidateRect(hwnd, ptr::null(), 1);
+    ok
+}
+
+/// 读取配置并应用到窗口（启动/外部重载/打开设置窗口共用）。
+unsafe fn apply_glass(hwnd: HWND) -> bool {
+    let path = ql_data_dir().join("config.toml");
+    let appearance = Config::load(&path)
+        .map(|c| c.appearance)
+        .unwrap_or_default();
+    apply_glass_mode(hwnd, appearance.glass)
+}
+
+fn read_url_entries(path: &PathBuf) -> Vec<UrlEntry> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<Vec<UrlEntry>>(&text).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn write_url_entries(path: &PathBuf, list: &[UrlEntry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(list).map_err(|e| format!("序列化网址失败: {e}"))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("替换网址文件失败: {e}"))?;
+    Ok(())
+}
+
+fn url_row_text(e: &UrlEntry) -> String {
+    let name = e.name.trim();
+    if name.is_empty() {
+        e.url.clone()
+    } else {
+        format!("{name}  —  {}", e.url)
+    }
+}
+
+// —— 设置窗口几何（全部按逻辑像素 × DPI）——
+fn st_close_rect(sw: i32, dpi: u32) -> RECT {
+    st_rc(sw - px(dpi, 40.0), px(dpi, 10.0), sw - px(dpi, 10.0), px(dpi, 40.0))
+}
+fn st_nav_rect(i: usize, dpi: u32) -> RECT {
+    let top = px(dpi, 64.0) + i as i32 * px(dpi, 40.0);
+    st_rc(px(dpi, 12.0), top, px(dpi, 136.0), top + px(dpi, 34.0))
+}
+fn st_save_rect(sw: i32, sh: i32, dpi: u32) -> RECT {
+    st_rc(sw - px(dpi, 140.0), sh - px(dpi, 46.0), sw - px(dpi, 24.0), sh - px(dpi, 12.0))
+}
+fn st_cancel_rect(sw: i32, sh: i32, dpi: u32) -> RECT {
+    st_rc(sw - px(dpi, 232.0), sh - px(dpi, 46.0), sw - px(dpi, 152.0), sh - px(dpi, 12.0))
+}
+fn st_mod_rect(i: usize, dpi: u32) -> RECT {
+    let l = px(dpi, 340.0) + i as i32 * px(dpi, 88.0);
+    st_rc(l, px(dpi, 64.0), l + px(dpi, 84.0), px(dpi, 86.0))
+}
+fn st_key_edit_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 340.0), px(dpi, 100.0), px(dpi, 340.0) + px(dpi, 150.0), px(dpi, 100.0) + px(dpi, 30.0))
+}
+fn st_max_edit_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 340.0), px(dpi, 142.0), px(dpi, 340.0) + px(dpi, 96.0), px(dpi, 142.0) + px(dpi, 30.0))
+}
+fn st_check_start_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 340.0), px(dpi, 188.0), px(dpi, 440.0), px(dpi, 210.0))
+}
+fn st_check_desktop_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 452.0), px(dpi, 188.0), px(dpi, 552.0), px(dpi, 210.0))
+}
+fn st_folder_list_rect(sw: i32, dpi: u32) -> RECT {
+    st_rc(px(dpi, 340.0), px(dpi, 230.0), sw - px(dpi, 24.0), px(dpi, 326.0))
+}
+fn st_folder_add_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 340.0), px(dpi, 336.0), px(dpi, 340.0) + px(dpi, 88.0), px(dpi, 366.0))
+}
+fn st_folder_remove_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 438.0), px(dpi, 336.0), px(dpi, 438.0) + px(dpi, 88.0), px(dpi, 366.0))
+}
+/// 基本设置页：结果列表是否显示详情行。
+fn st_details_check_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 340.0), px(dpi, 486.0), px(dpi, 700.0), px(dpi, 512.0))
+}
+fn st_glass_none_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 168.0), px(dpi, 440.0), px(dpi, 344.0), px(dpi, 472.0))
+}
+fn st_glass_legacy_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 360.0), px(dpi, 440.0), px(dpi, 536.0), px(dpi, 472.0))
+}
+fn st_url_list_rect(sw: i32, dpi: u32) -> RECT {
+    st_rc(px(dpi, 168.0), px(dpi, 80.0), sw - px(dpi, 24.0), px(dpi, 168.0))
+}
+fn st_url_edit_rect(sw: i32, dpi: u32, row: usize, is_edit: bool) -> RECT {
+    let top = px(dpi, 176.0) + row as i32 * px(dpi, 34.0);
+    if is_edit {
+        st_rc(px(dpi, 240.0), top, sw - px(dpi, 24.0), top + px(dpi, 28.0))
+    } else {
+        st_rc(px(dpi, 168.0), top, px(dpi, 236.0), top + px(dpi, 28.0))
+    }
+}
+fn st_url_btn_rect(dpi: u32, which: usize) -> RECT {
+    let (l, w) = match which {
+        0 => (168.0, 80.0),
+        1 => (256.0, 96.0),
+        2 => (360.0, 72.0),
+        _ => (440.0, 100.0),
+    };
+    st_rc(px(dpi, l), px(dpi, 322.0), px(dpi, l + w), px(dpi, 352.0))
+}
+/// Agent 与网页页：启用 Agent 接入开关 / 打开管理网页 / 打开 MCP 配置 / 打开数据目录。
+fn st_agent_toggle_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 168.0), px(dpi, 242.0), px(dpi, 430.0), px(dpi, 270.0))
+}
+fn st_web_btn_rect(dpi: u32, which: usize) -> RECT {
+    let (l, w) = match which {
+        0 => (168.0, 132.0),
+        1 => (312.0, 132.0),
+        _ => (456.0, 120.0),
+    };
+    st_rc(px(dpi, l), px(dpi, 108.0), px(dpi, l + w), px(dpi, 140.0))
+}
+
+// —— 本地搜索页 ——
+fn st_backend_rect(dpi: u32, which: usize) -> RECT {
+    let (l, w) = match which {
+        0 => (168.0, 150.0),
+        1 => (330.0, 150.0),
+        _ => (492.0, 132.0),
+    };
+    st_rc(px(dpi, l), px(dpi, 92.0), px(dpi, l + w), px(dpi, 126.0))
+}
+fn st_autostart_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 168.0), px(dpi, 140.0), px(dpi, 412.0), px(dpi, 166.0))
+}
+/// 本地搜索页「Arke 自动后台启动」开关（与 Everything 自动启动同一行右侧）。
+fn st_arke_autostart_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 430.0), px(dpi, 140.0), px(dpi, 736.0), px(dpi, 166.0))
+}
+/// 本地搜索页「结果显示内嵌预览」开关。
+fn st_preview_check_rect(dpi: u32) -> RECT {
+    st_rc(px(dpi, 168.0), px(dpi, 174.0), px(dpi, 736.0), px(dpi, 202.0))
+}
+fn st_search_path_rect(sw: i32, dpi: u32, row: usize) -> RECT {
+    let top = 296.0 + row as f32 * 70.0;
+    st_rc(
+        px(dpi, 300.0),
+        px(dpi, top),
+        sw - px(dpi, 24.0),
+        px(dpi, top) + px(dpi, 30.0),
+    )
+}
+
+unsafe fn get_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+unsafe fn set_text(hwnd: HWND, s: &str) {
+    let w = wide(s);
+    SetWindowTextW(hwnd, w.as_ptr());
+}
+
+/// 在设置窗口客户区绘制一行文字（自选字体/颜色，透明背景）。
+unsafe fn st_text(hdc: HDC, font: isize, color: u32, text: &str, r: &RECT, flags: u32) {
+    let prev = SelectObject(hdc, font as HGDIOBJ);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, color);
+    let mut rr = *r;
+    let w = wide(text);
+    DrawTextW(hdc, w.as_ptr(), -1, &mut rr, flags);
+    SelectObject(hdc, prev);
+}
+
+unsafe fn st_draw_button(hdc: HDC, r: &RECT, label: &str, primary: bool) {
+    let brush = if primary { BRUSH_ACCENT } else { BRUSH_BTN };
+    FillRect(hdc, r, brush as HBRUSH);
+    let mut rr = *r;
+    st_text(
+        hdc,
+        FONT_LIST,
+        COLOR_TEXT,
+        label,
+        &mut rr,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+    );
+}
+
+unsafe fn st_draw_checkbox(hdc: HDC, dpi: u32, r: &RECT, label: &str, checked: bool) {
+    let sz = px(dpi, 16.0);
+    let top = r.top + ((r.bottom - r.top) - sz) / 2;
+    let boxr = st_rc(r.left, top, r.left + sz, top + sz);
+    if checked {
+        FillRect(hdc, &boxr, BRUSH_ACCENT as HBRUSH);
+        st_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT_SELECTED,
+            "✓",
+            &boxr,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+    } else {
+        FillRect(hdc, &boxr, BRUSH_BTN as HBRUSH);
+    }
+    let tr = st_rc(boxr.right + px(dpi, 6.0), r.top, r.right, r.bottom);
+    st_text(
+        hdc,
+        FONT_LIST,
+        COLOR_TEXT,
+        label,
+        &tr,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+}
+
+unsafe fn st_draw_label(hdc: HDC, dpi: u32, text: &str, x: f32, y: f32, w: f32, h: f32) {
+    let r = st_rc(px(dpi, x), px(dpi, y), px(dpi, x + w), px(dpi, y + h));
+    st_text(
+        hdc,
+        FONT_LIST,
+        COLOR_TEXT,
+        text,
+        &r,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+}
+
+unsafe fn st_draw_hint(hdc: HDC, dpi: u32, text: &str, x: f32, y: f32, w: f32, h: f32) {
+    let r = st_rc(px(dpi, x), px(dpi, y), px(dpi, x + w), px(dpi, y + h));
+    let mut rr = r;
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_HINT,
+        text,
+        &mut rr,
+        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
+    );
+}
+
+unsafe fn st_set_status(st: &mut SettingsState, hwnd: HWND, msg: &str, err: bool) {
+    st.status = msg.to_string();
+    st.status_err = err;
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+/// 创建设置窗口用的单行 / 多行输入框。
+unsafe fn st_make_edit(parent: HWND, id: i32, style: u32, r: &RECT) -> HWND {
+    let h = CreateWindowExW(
+        0,
+        wide("EDIT").as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        parent,
+        id as usize as *mut std::ffi::c_void,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    );
+    SendMessageW(h, WM_SETFONT, FONT_LIST as WPARAM, 1);
+    // EM_SETMARGINS：左右各留 6 逻辑像素内边距，文字不贴边
+    let m = px(GetDpiForWindow(parent), 6.0) & 0xffff;
+    SendMessageW(h, 0x00D3, 3, (m | (m << 16)) as isize);
+    h
+}
+
+unsafe fn st_make_listbox(parent: HWND, id: i32, r: &RECT, dpi: u32) -> HWND {
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WS_VSCROLL
+        | LBS_NOTIFY as u32
+        | LBS_OWNERDRAWFIXED as u32
+        | LBS_HASSTRINGS as u32
+        | LBS_NOINTEGRALHEIGHT as u32;
+    let h = CreateWindowExW(
+        0,
+        wide("LISTBOX").as_ptr(),
+        wide("").as_ptr(),
+        style,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        parent,
+        id as usize as *mut std::ffi::c_void,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    );
+    SendMessageW(h, WM_SETFONT, FONT_LIST as WPARAM, 1);
+    SendMessageW(h, LB_SETITEMHEIGHT, 0, px(dpi, 28.0) as isize);
+    allow_dark_window(h);
+    h
+}
+
+unsafe fn lb_add(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    SendMessageW(hwnd, LB_ADDSTRING, 0, w.as_ptr() as isize);
+}
+
+/// 把设置草稿状态和控件建立起来（窗口创建之后调用）。
+unsafe fn settings_create_controls(hwnd: HWND, st: &mut SettingsState) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let sw = rc.right - rc.left;
+    let dpi = st.dpi;
+
+    // 基本设置页
+    let r = st_key_edit_rect(dpi);
+    st.e_key = st_make_edit(hwnd, 3011, ES_AUTOHSCROLL as u32, &r);
+    let r = st_max_edit_rect(dpi);
+    st.e_max = st_make_edit(hwnd, 3012, ES_AUTOHSCROLL as u32, &r);
+    let r = st_folder_list_rect(sw, dpi);
+    st.l_folders = st_make_listbox(hwnd, SET_FOLDER_LIST, &r, dpi);
+
+    // 网址书签页
+    let r = st_url_list_rect(sw, dpi);
+    st.l_urls = st_make_listbox(hwnd, SET_URL_LIST, &r, dpi);
+    let r = st_url_edit_rect(sw, dpi, 0, true);
+    st.e_url_name = st_make_edit(hwnd, 3021, ES_AUTOHSCROLL as u32, &r);
+    let r = st_url_edit_rect(sw, dpi, 1, true);
+    st.e_url_url = st_make_edit(hwnd, 3022, ES_AUTOHSCROLL as u32, &r);
+    let r = st_url_edit_rect(sw, dpi, 2, true);
+    st.e_url_tags = st_make_edit(hwnd, 3023, ES_AUTOHSCROLL as u32, &r);
+    let r = st_url_edit_rect(sw, dpi, 3, true);
+    st.e_url_note = st_make_edit(hwnd, 3024, ES_AUTOHSCROLL as u32, &r);
+
+    // 本地搜索页
+    let r = st_search_path_rect(sw, dpi, 0);
+    st.e_everything_path = st_make_edit(hwnd, SET_EVERYTHING_PATH_EDIT, ES_AUTOHSCROLL as u32, &r);
+    let r = st_search_path_rect(sw, dpi, 1);
+    st.e_arke_path = st_make_edit(hwnd, SET_ARKE_PATH_EDIT, ES_AUTOHSCROLL as u32, &r);
+
+    // 「Agent 与网页」页为自绘说明与按钮，无原生输入控件。
+
+    // 初始内容
+    set_text(st.e_key, "Space");
+    // 调用方已把配置写入状态时，用状态回填（见 open_settings）
+}
+
+/// 按当前页面显示/隐藏子控件并重绘。
+unsafe fn settings_show_page(hwnd: HWND, st: &SettingsState) {
+    let basic = st.page == 0;
+    let urls = st.page == 1;
+    let search = st.page == 3;
+    for h in [st.e_key, st.e_max, st.l_folders] {
+        ShowWindow(h, if basic { SW_SHOW } else { SW_HIDE });
+    }
+    for h in [st.l_urls, st.e_url_name, st.e_url_url, st.e_url_tags, st.e_url_note] {
+        ShowWindow(h, if urls { SW_SHOW } else { SW_HIDE });
+    }
+    for h in [st.e_everything_path, st.e_arke_path] {
+        ShowWindow(h, if search { SW_SHOW } else { SW_HIDE });
+    }
+    InvalidateRect(hwnd, ptr::null(), 1);
+}
+
+unsafe fn settings_switch_page(hwnd: HWND, st: &mut SettingsState, page: usize) {
+    if page >= SET_PAGE_COUNT || st.page == page {
+        return;
+    }
+    st.page = page;
+    settings_show_page(hwnd, st);
+}
+
+/// 把选中的网址条目回填到下方输入框（无选中则清空）。
+unsafe fn settings_url_fill(st: &mut SettingsState, sel: Option<usize>) {
+    st.urls_sel = sel.and_then(|i| if i < st.url_entries.len() { Some(i) } else { None });
+    match st.urls_sel {
+        Some(i) => {
+            let e = &st.url_entries[i];
+            set_text(st.e_url_name, &e.name);
+            set_text(st.e_url_url, &e.url);
+            set_text(st.e_url_tags, &e.tags.join(", "));
+            set_text(st.e_url_note, e.note.as_deref().unwrap_or(""));
+        }
+        None => {
+            for h in [st.e_url_name, st.e_url_url, st.e_url_tags, st.e_url_note] {
+                set_text(h, "");
+            }
+        }
+    }
+}
+
+/// 把下方输入框的内容提交到当前选中的网址条目，并更新列表框那一行。
+unsafe fn settings_url_commit(st: &mut SettingsState, show_status: bool) -> Result<(), String> {
+    let Some(i) = st.urls_sel else {
+        return Ok(());
+    };
+    if i >= st.url_entries.len() {
+        return Ok(());
+    }
+    let url = get_text(st.e_url_url).trim().to_string();
+    if url.is_empty() {
+        if show_status {
+            st.status = "网址不能为空".to_string();
+            st.status_err = true;
+        }
+        return Err("网址不能为空".into());
+    }
+    let mut name = get_text(st.e_url_name).trim().to_string();
+    if name.is_empty() {
+        name = url.clone();
+    }
+    let tags_raw = get_text(st.e_url_tags);
+    let tags: Vec<String> = tags_raw
+        .split(|c| c == ',' || c == '，' || c == ';' || c == '；')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let note_raw = get_text(st.e_url_note).trim().to_string();
+    let note = if note_raw.is_empty() { None } else { Some(note_raw) };
+    let entry = UrlEntry {
+        name: name.clone(),
+        url: url.clone(),
+        tags,
+        note,
+    };
+    st.url_entries[i] = entry;
+    // 更新列表行
+    let lb = st.l_urls;
+    let w = wide(&url_row_text(&st.url_entries[i]));
+    SendMessageW(lb, LB_DELETESTRING, i, 0);
+    SendMessageW(lb, LB_INSERTSTRING, i, w.as_ptr() as isize);
+    SendMessageW(lb, LB_SETCURSEL, i, 0);
+    Ok(())
+}
+
+/// 打开设置窗口：重新从磁盘读取 config.toml / urls.json，反映外部编辑。
+unsafe fn open_settings(main_hwnd: HWND) {
+    if SETTINGS_HWND != 0 {
+        let h = SETTINGS_HWND as HWND;
+        ShowWindow(h, SW_SHOW);
+        SetForegroundWindow(h);
+        return;
+    }
+    let dir = ql_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("config.toml");
+    let cfg = Config::load(&cfg_path).unwrap_or_else(|_| Config::default());
+    let url_file = cfg.scan.url_file.clone();
+    let url_entries = read_url_entries(&dir.join(&url_file));
+    let mut mods = [false; 4];
+    for m in &cfg.hotkey.modifiers {
+        let ml = m.to_lowercase();
+        if ml == "win" || ml == "windows" || ml == "super" {
+            mods[0] = true;
+        } else if ml == "alt" {
+            mods[1] = true;
+        } else if ml == "ctrl" || ml == "control" {
+            mods[2] = true;
+        } else if ml == "shift" {
+            mods[3] = true;
+        }
+    }
+
+    // 注册窗口类（只注册一次；背景刷用主窗口创建的深色刷）
+    let class_name = wide("QuickLaunchSettings");
+    if !SETTINGS_CLASS_REGISTERED {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(settings_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: ptr::null_mut(),
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: BRUSH_BG as HBRUSH,
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        if RegisterClassExW(&wc) != 0 {
+            SETTINGS_CLASS_REGISTERED = true;
+        }
+    }
+    if !SETTINGS_CLASS_REGISTERED {
+        return;
+    }
+
+    let st = Box::new(SettingsState {
+        main_hwnd,
+        dpi: GetDpiForSystem().max(96),
+        page: 0,
+        url_file,
+        mods,
+        start_menu: cfg.scan.start_menu,
+        desktop: cfg.scan.desktop,
+        extra_folders: cfg.scan.extra_folders.clone(),
+        show_details: cfg.ui.show_details,
+        show_preview: cfg.ui.show_preview,
+        glass: cfg.appearance.glass,
+        saved_glass: cfg.appearance.glass,
+        agent_enabled: cfg.agent.enabled,
+        url_entries,
+        urls_sel: None,
+        status: String::new(),
+        status_err: false,
+        e_key: ptr::null_mut(),
+        e_max: ptr::null_mut(),
+        l_folders: ptr::null_mut(),
+        l_urls: ptr::null_mut(),
+        e_url_name: ptr::null_mut(),
+        e_url_url: ptr::null_mut(),
+        e_url_tags: ptr::null_mut(),
+        e_url_note: ptr::null_mut(),
+        file_backend: cfg.search.file_backend,
+        file_sort: cfg.search.file_sort,
+        auto_start_arke: cfg.search.auto_start_arke,
+        auto_start_everything: cfg.search.auto_start_everything,
+        everything_path: cfg.search.everything_path.clone(),
+        arke_path: cfg.search.arke_path.clone(),
+        e_everything_path: ptr::null_mut(),
+        e_arke_path: ptr::null_mut(),
+    });
+    let key_text = cfg.hotkey.key.clone();
+    let max_text = cfg.search.max_results.to_string();
+    let ev_path_text = cfg.search.everything_path.clone();
+    let arke_path_text = cfg.search.arke_path.clone();
+    let st_raw = Box::into_raw(st);
+
+    let dpi0 = GetDpiForSystem().max(96);
+    let w = px(dpi0, 760.0);
+    let h = px(dpi0, 620.0);
+    // 居中到鼠标所在显示器工作区
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let wa: RECT;
+    if mon.is_null() || GetMonitorInfoW(mon, &mut mi) == 0 {
+        wa = st_rc(0, 0, 1920, 1080);
+    } else {
+        wa = mi.rcWork;
+    }
+    let ww = wa.right - wa.left;
+    let wh = wa.bottom - wa.top;
+    let x = wa.left + ((ww - w) / 2).max(0);
+    let y = wa.top + ((wh - h) / 2).max(0);
+
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        class_name.as_ptr(),
+        class_name.as_ptr(),
+        WS_POPUP | WS_CLIPCHILDREN,
+        x,
+        y,
+        w,
+        h,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        ptr::null_mut(),
+        st_raw as *mut std::ffi::c_void,
+    );
+    if hwnd.is_null() {
+        drop(Box::from_raw(st_raw));
+        return;
+    }
+    SETTINGS_HWND = hwnd as isize;
+    (*st_raw).dpi = GetDpiForWindow(hwnd).max(96);
+    // 与主窗口一致的圆角 + 深色边框
+    let pref: i32 = DWMWCP_ROUND;
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        &pref as *const i32 as *const std::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let dark: i32 = 1;
+    DwmSetWindowAttribute(
+        hwnd,
+        20,
+        &dark as *const i32 as *const std::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+    allow_dark_window(hwnd);
+    // 按窗口实际 DPI 纠正一次尺寸并居中
+    let st = &mut *st_raw;
+    let dpi = st.dpi;
+    let w = px(dpi, 760.0);
+    let h = px(dpi, 620.0);
+    let x = wa.left + ((ww - w) / 2).max(0);
+    let y = wa.top + ((wh - h) / 2).max(0);
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    apply_glass_mode(hwnd, cfg.appearance.glass);
+
+    settings_create_controls(hwnd, st);
+    // 回填初值
+    set_text(st.e_key, &key_text);
+    set_text(st.e_max, &max_text);
+    set_text(st.e_everything_path, &ev_path_text);
+    set_text(st.e_arke_path, &arke_path_text);
+    for f in &st.extra_folders {
+        lb_add(st.l_folders, f);
+    }
+    for e in &st.url_entries {
+        lb_add(st.l_urls, &url_row_text(e));
+    }
+    if !st.url_entries.is_empty() {
+        SendMessageW(st.l_urls, LB_SETCURSEL, 0, 0);
+        settings_url_fill(st, Some(0));
+    }
+    settings_show_page(hwnd, st);
+    SetForegroundWindow(hwnd);
+}
+
+/// 「添加目录」：系统选择文件夹对话框，加入扫描目录列表（草稿）。
+unsafe fn settings_add_folder(hwnd: HWND, st: &mut SettingsState) {
+    let title = wide("选择要加入扫描的文件夹");
+    let mut bi: BROWSEINFOW = zeroed();
+    bi.hwndOwner = hwnd;
+    bi.lpszTitle = title.as_ptr();
+    bi.ulFlags = 0x0000_0001 | 0x0000_0040; // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return;
+    }
+    let mut buf = [0u16; 260];
+    let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+    CoTaskMemFree(pidl as *const std::ffi::c_void);
+    if ok == 0 {
+        return;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    if path.is_empty() || st.extra_folders.iter().any(|p| p == &path) {
+        return;
+    }
+    st.extra_folders.push(path.clone());
+    lb_add(st.l_folders, &path);
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+unsafe fn settings_remove_folder(st: &mut SettingsState) {
+    let idx = SendMessageW(st.l_folders, LB_GETCURSEL, 0, 0);
+    if idx >= 0 && (idx as usize) < st.extra_folders.len() {
+        let i = idx as usize;
+        st.extra_folders.remove(i);
+        SendMessageW(st.l_folders, LB_DELETESTRING, i, 0);
+    }
+}
+
+unsafe fn settings_url_button(hwnd: HWND, st: &mut SettingsState, which: usize) {
+    let dpi = st.dpi;
+    match which {
+        0 => {
+            // 新增草稿
+            let _ = settings_url_commit(st, false);
+            let entry = UrlEntry {
+                name: "新网址".to_string(),
+                url: "https://".to_string(),
+                tags: Vec::new(),
+                note: None,
+            };
+            st.url_entries.push(entry);
+            let idx = st.url_entries.len() - 1;
+            lb_add(st.l_urls, &url_row_text(&st.url_entries[idx]));
+            SendMessageW(st.l_urls, LB_SETCURSEL, idx, 0);
+            settings_url_fill(st, Some(idx));
+            st.status = "已新增一条网址草稿，填好后点「保存此条」".to_string();
+            st.status_err = false;
+            InvalidateRect(hwnd, ptr::null(), 0);
+            SetFocus(st.e_url_name);
+            let _ = dpi; // 保持界面刷新一致
+        }
+        1 => {
+            // 保存此条
+            if st.urls_sel.is_none() {
+                st.status = "请先在上方列表选中一条网址，或点「新增」".to_string();
+                st.status_err = true;
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return;
+            }
+            match settings_url_commit(st, false) {
+                Ok(()) => {
+                    st.status = "已保存到草稿，点底部「保存设置」后生效".to_string();
+                    st.status_err = false;
+                }
+                Err(e) => {
+                    st.status = e;
+                    st.status_err = true;
+                }
+            }
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        2 => {
+            // 删除选中
+            let Some(i) = st.urls_sel else {
+                st.status = "请先在上方列表选中要删除的网址".to_string();
+                st.status_err = true;
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return;
+            };
+            if i < st.url_entries.len() {
+                st.url_entries.remove(i);
+                SendMessageW(st.l_urls, LB_DELETESTRING, i, 0);
+                if st.url_entries.is_empty() {
+                    SendMessageW(st.l_urls, LB_SETCURSEL, usize::MAX, 0);
+                    settings_url_fill(st, None);
+                } else {
+                    let next = i.min(st.url_entries.len() - 1);
+                    SendMessageW(st.l_urls, LB_SETCURSEL, next, 0);
+                    settings_url_fill(st, Some(next));
+                }
+                st.status = "已从草稿删除，点底部「保存设置」后生效".to_string();
+                st.status_err = false;
+            }
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        _ => {
+            // 刷新图标
+            let mut url = get_text(st.e_url_url).trim().to_string();
+            if url.is_empty() {
+                if let Some(i) = st.urls_sel {
+                    if let Some(e) = st.url_entries.get(i) {
+                        url = e.url.clone();
+                    }
+                }
+            }
+            if url.is_empty() {
+                st.status = "请先选中或填写一个网址，再刷新图标".to_string();
+                st.status_err = true;
+            } else {
+                let cache = url_icon_cache_path(&url);
+                if cache.exists() {
+                    let _ = std::fs::remove_file(&cache);
+                }
+                spawn_favicon_fetch(st.main_hwnd, url);
+                st.status = "已请求重新下载网站图标，稍后回到主窗口查看".to_string();
+                st.status_err = false;
+            }
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
+/// 保存设置：写回 config.toml / urls.json，并热更新主窗口（热键、结果数、目录扫描、网址与图标）。
+unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), String> {
+    let _ = hwnd;
+    // 把网址页正在编辑的内容并入草稿
+    if st.urls_sel.is_some() {
+        settings_url_commit(st, false)?;
+    }
+
+    // 校验热键
+    let key = get_text(st.e_key).trim().to_string();
+    if parse_vk(&key) == 0 {
+        return Err("主键无效：请输入 Space 或单个字母/数字（如 K、1）".to_string());
+    }
+    let mut modifiers: Vec<String> = Vec::new();
+    for i in 0..4 {
+        if st.mods[i] {
+            modifiers.push(SET_MOD_LABELS[i].to_string());
+        }
+    }
+    if modifiers.is_empty() {
+        return Err("全局热键至少需要勾选一个修饰键（Win / Alt / Ctrl / Shift）".to_string());
+    }
+    // 校验最大结果数
+    let max_text = get_text(st.e_max).trim().to_string();
+    let max_results: usize = match max_text.parse::<usize>() {
+        Ok(n) if (1..=MAX_RESULTS_LIMIT).contains(&n) => n,
+        _ => return Err(format!("最大结果数需为 1–{MAX_RESULTS_LIMIT} 之间的整数")),
+    };
+    // 校验网址
+    for (i, e) in st.url_entries.iter().enumerate() {
+        if e.url.trim().is_empty() {
+            return Err(format!("第 {} 条网址为空，请填写或删除该条", i + 1));
+        }
+    }
+    let dir = ql_data_dir();
+    // 本地搜索页：路径留空表示自动探测；填了就必须是存在的文件，避免保存后静默不可用。
+    let everything_path = get_text(st.e_everything_path).trim().to_string();
+    if !everything_path.is_empty() && !Path::new(&everything_path).is_file() {
+        return Err("Everything 路径不存在：请填写 Everything.exe 的完整路径，或留空自动探测".to_string());
+    }
+    let arke_path = get_text(st.e_arke_path).trim().to_string();
+    if !arke_path.is_empty() && !Path::new(&arke_path).is_file() {
+        return Err("Arke 路径不存在：请填写 arke.exe 的完整路径，或留空自动探测".to_string());
+    }
+    let search = SearchConfig {
+        max_results,
+        file_backend: st.file_backend,
+        everything_path: everything_path.clone(),
+        arke_path: arke_path.clone(),
+        auto_start_arke: st.auto_start_arke,
+        auto_start_everything: st.auto_start_everything,
+        file_sort: st.file_sort,
+    };
+    st.everything_path = everything_path;
+    st.arke_path = arke_path;
+    let cfg = Config {
+        hotkey: HotkeyConfig {
+            modifiers: modifiers.clone(),
+            key: key.clone(),
+        },
+        scan: ScanConfig {
+            start_menu: st.start_menu,
+            desktop: st.desktop,
+            extra_folders: st.extra_folders.clone(),
+            url_file: st.url_file.clone(),
+        },
+        search: search.clone(),
+        appearance: AppearanceConfig {
+            glass: st.glass,
+        },
+        ui: UiConfig {
+            show_details: st.show_details,
+            show_preview: st.show_preview,
+        },
+        agent: AgentConfig {
+            enabled: st.agent_enabled,
+        },
+    };
+    cfg.save(&dir.join("config.toml"))?;
+    write_url_entries(&dir.join(&st.url_file), &st.url_entries)?;
+    // 保存成功后记下已应用方案，关闭设置窗口时不再回滚；主窗口与设置窗口热生效
+    st.saved_glass = st.glass;
+    let saved_mode = st.glass;
+    apply_glass_mode(st.main_hwnd, saved_mode);
+    apply_glass_mode(hwnd, saved_mode);
+
+    // —— 热更新正在运行的窗口 ——
+    let main = st.main_hwnd;
+    let app = APP_PTR as *mut App;
+    let mut hot_err: Option<String> = None;
+    if !app.is_null() && !main.is_null() && (*app).hwnd == main {
+        let a = &mut *app;
+        a.max_results = max_results;
+        a.file_backend = search.file_backend;
+        a.file_sort = search.file_sort;
+        a.everything_path = search.everything_path.clone();
+        a.arke_path = search.arke_path.clone();
+        a.auto_start_arke = search.auto_start_arke;
+        a.auto_start_everything = search.auto_start_everything;
+        a.show_details = st.show_details;
+        a.preview_enabled = st.show_preview;
+        a.glass = st.glass;
+        if a.auto_start_arke {
+            if let Some(exe) = find_arke_exe(&a.arke_path) {
+                let _ = start_arke_background(&exe);
+            }
+        }
+        // 重新扫描快捷方式 + 网址
+        let roots: Vec<PathBuf> = st.extra_folders.iter().map(PathBuf::from).collect();
+        let short_facts = scan_shortcuts(&roots, st.start_menu, st.desktop);
+        let url_facts = UrlProvider {
+            entries: st.url_entries.clone(),
+        }
+        .collect();
+        let targets: HashSet<String> = st.url_entries.iter().map(|e| e.url.clone()).collect();
+        // 删除已从 urls.json 移除的旧网址条目
+        a.catalog
+            .items
+            .retain(|it| it.fact.source != "url" || targets.contains(&it.fact.target));
+        a.catalog.upsert_facts(short_facts);
+        a.catalog.upsert_facts(url_facts);
+        for e in &st.url_entries {
+            let id = ItemId::new("url", &e.url);
+            let mut ann = a.catalog.annotation(&id).cloned().unwrap_or_default();
+            ann.tags = e.tags.clone();
+            ann.note = e.note.clone();
+            a.catalog.set_annotation(&id, ann);
+            if !url_icon_cache_path(&e.url).exists() {
+                spawn_favicon_fetch(main, e.url.clone());
+            }
+        }
+        let _ = CatalogStore::new(dir.join("catalog.json")).save(&a.catalog);
+        // 清掉网址图标内存缓存（磁盘缓存文件不变，下次绘制重新加载）
+        a.icon_store.remove_url_icons();
+        a.icons = vec![None; a.results.len()];
+        // 重新注册全局热键（先注销旧热键 / 旧键盘钩子）
+        UnregisterHotKey(main, HOTKEY_ID);
+        if HOTKEY_HOOK != 0 {
+            UnhookWindowsHookEx(HOTKEY_HOOK as HHOOK);
+            HOTKEY_HOOK = 0;
+        }
+        if let Err(e) = register_hotkey(main, &modifiers, &key) {
+            if let Err(e2) = install_keyboard_hook(&modifiers, &key) {
+                hot_err = Some(format!(
+                    "配置已保存，但热键未生效：{e}；备用键盘钩子也失败：{e2}"
+                ));
+            }
+        }
+        refresh_list(a);
+        // 详情行 / 预览开关会改变列表宽度与行高，重新布局并按新行高刷新列表
+        layout_window(main, &*a);
+        if a.show_preview {
+            if a.search_mode == SearchMode::Files && a.preview_enabled {
+                schedule_preview(main);
+            }
+        } else {
+            clear_preview(a);
+        }
+        if !a.hwnd.is_null() {
+            InvalidateRect(a.hwnd, ptr::null(), 1);
+        }
+    }
+    if let Some(e) = hot_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 关闭设置窗口：关闭期间抑制主窗口因失焦自动隐藏，关闭后把前台焦点还给可见的主窗口。
+unsafe fn settings_close_window(hwnd: HWND) {
+    let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+    let main = if st.is_null() { ptr::null_mut() } else { (*st).main_hwnd };
+    IN_SETTINGS_CLOSE = true;
+    DestroyWindow(hwnd);
+    if !main.is_null() && IsWindowVisible(main) != 0 {
+        let app = APP_PTR as *mut App;
+        if !app.is_null() && (*app).hwnd == main {
+            activate_window(main, (*app).edit);
+        }
+    }
+    IN_SETTINGS_CLOSE = false;
+    SETTINGS_CLOSED_AT = Some(Instant::now());
+}
+
+unsafe fn settings_save(hwnd: HWND, st: &mut SettingsState) {
+    match settings_apply(hwnd, st) {
+        Ok(()) => settings_close_window(hwnd),
+        Err(e) => st_set_status(st, hwnd, &e, true),
+    }
+}
+
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+            if !cs.is_null() {
+                let st = (*cs).lpCreateParams as *mut SettingsState;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as isize);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CLOSE => {
+            settings_close_window(hwnd);
+            0
+        }
+        WM_COMMAND => {
+            let control_id = (wparam & 0xffff) as i32;
+            let notify_code = (wparam >> 16) as u32;
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() && control_id == SET_URL_LIST && notify_code == LBN_SELCHANGE as u32 {
+                let idx = SendMessageW((*st).l_urls, LB_GETCURSEL, 0, 0);
+                if idx >= 0 {
+                    settings_url_fill(&mut *st, Some(idx as usize));
+                } else {
+                    settings_url_fill(&mut *st, None);
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if st.is_null() {
+                return 0;
+            }
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let dpi = (*st).dpi;
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let sw = rc.right;
+            let sh = rc.bottom;
+            let hit = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+            // 右上角 ×
+            if hit(&st_close_rect(sw, dpi)) {
+                settings_close_window(hwnd);
+                return 0;
+            }
+            // 左侧导航
+            for i in 0..SET_PAGE_COUNT {
+                if hit(&st_nav_rect(i, dpi)) {
+                    settings_switch_page(hwnd, &mut *st, i);
+                    return 0;
+                }
+            }
+            // 底栏 取消 / 保存
+            if hit(&st_cancel_rect(sw, sh, dpi)) {
+                settings_close_window(hwnd);
+                return 0;
+            }
+            if hit(&st_save_rect(sw, sh, dpi)) {
+                settings_save(hwnd, &mut *st);
+                return 0;
+            }
+            match (*st).page {
+                0 => {
+                    for i in 0..4 {
+                        if hit(&st_mod_rect(i, dpi)) {
+                            (*st).mods[i] = !(*st).mods[i];
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                            return 0;
+                        }
+                    }
+                    if hit(&st_check_start_rect(dpi)) {
+                        (*st).start_menu = !(*st).start_menu;
+                    } else if hit(&st_check_desktop_rect(dpi)) {
+                        (*st).desktop = !(*st).desktop;
+                    } else if hit(&st_folder_add_rect(dpi)) {
+                        settings_add_folder(hwnd, &mut *st);
+                    } else if hit(&st_folder_remove_rect(dpi)) {
+                        settings_remove_folder(&mut *st);
+                    } else if hit(&st_glass_none_rect(dpi)) {
+                        (*st).glass = GlassMode::None;
+                        apply_glass_mode(hwnd, GlassMode::None);
+                        let main = (*st).main_hwnd;
+                        if !main.is_null() {
+                            apply_glass_mode(main, GlassMode::None);
+                        }
+                    } else if hit(&st_glass_legacy_rect(dpi)) {
+                        (*st).glass = GlassMode::LegacyAcrylic;
+                        apply_glass_mode(hwnd, GlassMode::LegacyAcrylic);
+                        let main = (*st).main_hwnd;
+                        if !main.is_null() {
+                            apply_glass_mode(main, GlassMode::LegacyAcrylic);
+                        }
+                    } else if hit(&st_details_check_rect(dpi)) {
+                        (*st).show_details = !(*st).show_details;
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                1 => {
+                    for which in 0..4 {
+                        if hit(&st_url_btn_rect(dpi, which)) {
+                            settings_url_button(hwnd, &mut *st, which);
+                            return 0;
+                        }
+                    }
+                }
+                2 => {
+                    if hit(&st_agent_toggle_rect(dpi)) {
+                        (*st).agent_enabled = !(*st).agent_enabled;
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
+                    for which in 0..3 {
+                        if hit(&st_web_btn_rect(dpi, which)) {
+                            match which {
+                                0 => match open_web_dashboard() {
+                                    Ok(()) => st_set_status(&mut *st, hwnd, "已打开本地管理网页", false),
+                                    Err(e) => st_set_status(&mut *st, hwnd, &e, true),
+                                },
+                                1 => match write_mcp_config_file() {
+                                    Ok(path) => {
+                                        let ps = path.to_string_lossy().to_string();
+                                        match launch(&ps, EntryKind::File) {
+                                            Ok(()) => st_set_status(
+                                                &mut *st,
+                                                hwnd,
+                                                &format!("已生成并打开 MCP 配置：{ps}"),
+                                                false,
+                                            ),
+                                            Err(e) => st_set_status(
+                                                &mut *st,
+                                                hwnd,
+                                                &format!("已生成 MCP 配置：{ps}（打开失败：{e}）"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                    Err(e) => st_set_status(&mut *st, hwnd, &e, true),
+                                },
+                                _ => {
+                                    let dir = ql_data_dir();
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    match launch(&dir.to_string_lossy(), EntryKind::File) {
+                                        Ok(()) => st_set_status(
+                                            &mut *st,
+                                            hwnd,
+                                            "已在资源管理器中打开数据目录",
+                                            false,
+                                        ),
+                                        Err(e) => st_set_status(&mut *st, hwnd, &e, true),
+                                    }
+                                }
+                            }
+                            return 0;
+                        }
+                    }
+                }
+                3 => {
+                    let mut changed = false;
+                    for i in 0..3 {
+                        if hit(&st_backend_rect(dpi, i)) {
+                            (*st).file_backend = match i {
+                                0 => FileBackend::Auto,
+                                1 => FileBackend::Everything,
+                                _ => FileBackend::Arke,
+                            };
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if !changed && hit(&st_autostart_rect(dpi)) {
+                        (*st).auto_start_everything = !(*st).auto_start_everything;
+                        changed = true;
+                    }
+                    if !changed && hit(&st_arke_autostart_rect(dpi)) {
+                        (*st).auto_start_arke = !(*st).auto_start_arke;
+                        changed = true;
+                    }
+                    if !changed && hit(&st_preview_check_rect(dpi)) {
+                        (*st).show_preview = !(*st).show_preview;
+                        changed = true;
+                    }
+                    if changed {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            SETTINGS_HWND = 0;
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() {
+                // 未保存就关闭（取消/右上角 ×）：把预览过的窗口模糊效果回滚到已保存方案
+                let stv = &*st;
+                if stv.glass != stv.saved_glass {
+                    apply_glass_mode(hwnd, stv.saved_glass);
+                    let app = APP_PTR as *mut App;
+                    if !app.is_null() && !stv.main_hwnd.is_null() && (*app).hwnd == stv.main_hwnd {
+                        apply_glass_mode(stv.main_hwnd, stv.saved_glass);
+                    }
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(st));
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            // 顶部标题区可拖动；关闭按钮与内容区交给客户区处理
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            let dpi = if st.is_null() { 96 } else { (*st).dpi };
+            let mut wr: RECT = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let lx = sx - wr.left;
+            let ly = sy - wr.top;
+            let sw = wr.right - wr.left;
+            if ly < px(dpi, 46.0)
+                && !(lx >= sw - px(dpi, 44.0) && lx < sw && ly >= px(dpi, 6.0) && ly < px(dpi, 44.0))
+            {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = wparam as HDC;
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            let dpi = if st.is_null() { 96 } else { (*st).dpi };
+            let _ = dpi;
+            SetBkColor(hdc, COLOR_FIELD);
+            SetTextColor(hdc, COLOR_TEXT);
+            BRUSH_FIELD as LRESULT
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetBkColor(hdc, COLOR_BG);
+            SetTextColor(hdc, COLOR_TEXT);
+            BRUSH_BG as LRESULT
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DRAWITEMSTRUCT);
+            if dis.CtlID == SET_FOLDER_LIST as u32 || dis.CtlID == SET_URL_LIST as u32 {
+                let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+                let dpi = if st.is_null() { 96 } else { (*st).dpi };
+                let selected = (dis.itemState & ODS_SELECTED) != 0;
+                let bg = if selected { BRUSH_ACCENT } else { BRUSH_FIELD };
+                FillRect(dis.hDC, &dis.rcItem, bg as HBRUSH);
+                if dis.itemID != u32::MAX {
+                    let len = SendMessageW(dis.hwndItem, LB_GETTEXTLEN, dis.itemID as usize, 0);
+                    if len >= 0 {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        SendMessageW(
+                            dis.hwndItem,
+                            LB_GETTEXT,
+                            dis.itemID as usize,
+                            buf.as_mut_ptr() as isize,
+                        );
+                        let text = String::from_utf16_lossy(&buf[..len as usize]);
+                        let mut r = dis.rcItem;
+                        r.left += px(dpi, 10.0);
+                        r.right -= px(dpi, 6.0);
+                        st_text(
+                            dis.hDC,
+                            FONT_LIST,
+                            if selected { COLOR_TEXT_SELECTED } else { COLOR_TEXT },
+                            &text,
+                            &r,
+                            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                    }
+                }
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc.is_null() {
+                return 0;
+            }
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if st.is_null() {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            let dpi = (*st).dpi;
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let sw = rc.right;
+            let sh = rc.bottom;
+            // 背景
+            FillRect(hdc, &rc, BRUSH_BG as HBRUSH);
+            // 左侧栏
+            let sb = st_rc(0, 0, px(dpi, 152.0), sh);
+            FillRect(hdc, &sb, BRUSH_SIDEBAR as HBRUSH);
+            // 标题与版本号
+            let title_r = st_rc(px(dpi, 16.0), px(dpi, 8.0), px(dpi, 150.0), px(dpi, 38.0));
+            st_text(
+                hdc,
+                FONT_SEARCH,
+                COLOR_TEXT,
+                "QuickLaunch",
+                &title_r,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+            let ver_r = st_rc(px(dpi, 16.0), px(dpi, 38.0), px(dpi, 146.0), px(dpi, 58.0));
+            st_text(
+                hdc,
+                FONT_HINT,
+                COLOR_HINT,
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                &ver_r,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+            // 导航项
+            for i in 0..SET_PAGE_COUNT {
+                let r = st_nav_rect(i, dpi);
+                let selected = i == (*st).page;
+                if selected {
+                    FillRect(hdc, &r, BRUSH_BTN as HBRUSH);
+                    let bar = st_rc(r.left, r.top, r.left + px(dpi, 3.0), r.bottom);
+                    FillRect(hdc, &bar, BRUSH_ACCENT as HBRUSH);
+                }
+                let tr = st_rc(r.left + px(dpi, 14.0), r.top, r.right, r.bottom);
+                let mut tr = tr;
+                st_text(
+                    hdc,
+                    FONT_LIST,
+                    if selected { COLOR_TEXT } else { COLOR_HINT },
+                    SET_NAV_TITLES[i],
+                    &mut tr,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
+            // 关闭按钮
+            let cr = st_close_rect(sw, dpi);
+            let mut crr = cr;
+            st_text(
+                hdc,
+                FONT_SEARCH,
+                COLOR_HINT,
+                "×",
+                &mut crr,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+            );
+
+            // —— 当前页面内容 ——
+            match (*st).page {
+                0 => {
+                    // 基本设置
+                    let tr = st_rc(px(dpi, 168.0), px(dpi, 18.0), px(dpi, 420.0), px(dpi, 48.0));
+                    let mut tr = tr;
+                    st_text(
+                        hdc,
+                        FONT_SEARCH,
+                        COLOR_TEXT,
+                        "基本设置",
+                        &mut tr,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                    st_draw_label(hdc, dpi, "全局热键", 168.0, 62.0, 150.0, 24.0);
+                    for i in 0..4 {
+                        let r = st_mod_rect(i, dpi);
+                        st_draw_checkbox(hdc, dpi, &r, SET_MOD_LABELS[i], (*st).mods[i]);
+                    }
+                    st_draw_label(hdc, dpi, "主键", 168.0, 104.0, 150.0, 22.0);
+                    st_draw_hint(hdc, dpi, "如 Space、K、1", 504.0, 104.0, 200.0, 22.0);
+                    st_draw_label(hdc, dpi, "最大结果数", 168.0, 146.0, 150.0, 22.0);
+                    st_draw_hint(hdc, dpi, "1–1000，默认 30", 450.0, 146.0, 220.0, 22.0);
+                    st_draw_label(hdc, dpi, "扫描来源", 168.0, 188.0, 150.0, 22.0);
+                    let rs = st_check_start_rect(dpi);
+                    st_draw_checkbox(hdc, dpi, &rs, "开始菜单", (*st).start_menu);
+                    let rd = st_check_desktop_rect(dpi);
+                    st_draw_checkbox(hdc, dpi, &rd, "桌面", (*st).desktop);
+                    st_draw_label(hdc, dpi, "附加扫描目录", 168.0, 230.0, 150.0, 22.0);
+                    let ra = st_folder_add_rect(dpi);
+                    st_draw_button(hdc, &ra, "添加目录", false);
+                    let rr = st_folder_remove_rect(dpi);
+                    st_draw_button(hdc, &rr, "移除选中", false);
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "「添加目录」会把所选文件夹及其子目录中的快捷方式/程序加入结果。扫描顺序：开始菜单 / 桌面 / 附加目录。修改后点底部「保存设置」会立即重新扫描并生效。",
+                        168.0,
+                        376.0,
+                        (sw - px(dpi, 192.0)) as f32 / dpi_scale(dpi),
+                        60.0,
+                    );
+                    st_draw_label(hdc, dpi, "窗口效果", 168.0, 416.0, 150.0, 24.0);
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "旧版亚克力会透出桌面背景并模糊；无玻璃为默认纯深色",
+                        340.0,
+                        416.0,
+                        396.0,
+                        24.0,
+                    );
+                    st_draw_button(
+                        hdc,
+                        &st_glass_none_rect(dpi),
+                        "无玻璃效果（默认）",
+                        (*st).glass == GlassMode::None,
+                    );
+                    st_draw_button(
+                        hdc,
+                        &st_glass_legacy_rect(dpi),
+                        "旧版亚克力（模糊）",
+                        (*st).glass == GlassMode::LegacyAcrylic,
+                    );
+                    st_draw_label(hdc, dpi, "显示详情", 168.0, 484.0, 150.0, 28.0);
+                    let details_r = st_details_check_rect(dpi);
+                    st_draw_checkbox(
+                        hdc,
+                        dpi,
+                        &details_r,
+                        "在结果列表中显示详情行（路径 / 网址 / 标签 / 备注）",
+                        (*st).show_details,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "开启：每条显示两行（名称 + 路径/网址/标签/备注）；关闭：恢复单行紧凑列表。保存后生效。",
+                        340.0,
+                        514.0,
+                        396.0,
+                        38.0,
+                    );
+                }
+                1 => {
+                    // 网址书签
+                    let tr = st_rc(px(dpi, 168.0), px(dpi, 18.0), px(dpi, 420.0), px(dpi, 48.0));
+                    let mut tr = tr;
+                    st_text(
+                        hdc,
+                        FONT_SEARCH,
+                        COLOR_TEXT,
+                        "网址书签",
+                        &mut tr,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "保存后在主窗口可按名称、标签、备注或网址检索；点选上方条目后在下方编辑。",
+                        168.0,
+                        48.0,
+                        540.0,
+                        22.0,
+                    );
+                    let labels = ["名称", "网址", "标签", "备注"];
+                    for row in 0..4 {
+                        let r = st_url_edit_rect(sw, dpi, row, false);
+                        let mut r = r;
+                        st_text(
+                            hdc,
+                            FONT_LIST,
+                            COLOR_TEXT,
+                            labels[row],
+                            &mut r,
+                            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                        );
+                    }
+                    let btns = ["新增", "保存此条", "删除", "刷新图标"];
+                    for which in 0..4 {
+                        let r = st_url_btn_rect(dpi, which);
+                        st_draw_button(hdc, &r, btns[which], which == 1);
+                    }
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "标签可用英文或中文逗号分隔多个。修改后先点「保存此条」暂存，再点底部「保存设置」写入并生效；「刷新图标」会重新下载该网址的网站图标（favicon）。",
+                        168.0,
+                        360.0,
+                        540.0,
+                        60.0,
+                    );
+                }
+                2 => {
+                    // Agent 与网页（替代原「提示词模板」）
+                    let tr = st_rc(px(dpi, 168.0), px(dpi, 18.0), px(dpi, 440.0), px(dpi, 48.0));
+                    let mut tr = tr;
+                    st_text(
+                        hdc,
+                        FONT_SEARCH,
+                        COLOR_TEXT,
+                        "Agent 与网页",
+                        &mut tr,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "把参数交给 Agent 修改，或直接在浏览器里查看全部程序与网页。",
+                        168.0,
+                        50.0,
+                        552.0,
+                        24.0,
+                    );
+
+                    st_draw_label(hdc, dpi, "浏览器查看", 168.0, 80.0, 200.0, 22.0);
+                    let btns = ["打开管理网页", "打开 MCP 配置", "打开数据目录"];
+                    for i in 0..3 {
+                        let r = st_web_btn_rect(dpi, i);
+                        st_draw_button(hdc, &r, btns[i], i == 0);
+                    }
+                    // 当前网页地址框
+                    let url_box = st_rc(px(dpi, 168.0), px(dpi, 150.0), px(dpi, 736.0), px(dpi, 188.0));
+                    FillRect(hdc, &url_box, BRUSH_FIELD as HBRUSH);
+                    let mut ur = st_rc(
+                        url_box.left + px(dpi, 12.0),
+                        url_box.top,
+                        url_box.right - px(dpi, 12.0),
+                        url_box.bottom,
+                    );
+                    let web_url = web::url();
+                    st_text(
+                        hdc,
+                        FONT_LIST,
+                        if web::is_running() { COLOR_OK } else { COLOR_HINT },
+                        &web_url,
+                        &mut ur,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "只监听本机 127.0.0.1，不对外网开放；页面展示条目名称、路径/网址、标签、备注、分组与置顶/隐藏状态，支持搜索和按程序/网页筛选，每 5 秒自动刷新。",
+                        168.0,
+                        196.0,
+                        552.0,
+                        44.0,
+                    );
+
+                    let toggle_r = st_agent_toggle_rect(dpi);
+                    st_draw_checkbox(
+                        hdc,
+                        dpi,
+                        &toggle_r,
+                        "启用 Agent 接入（MCP）",
+                        (*st).agent_enabled,
+                    );
+                    let state_r = st_rc(
+                        px(dpi, 438.0),
+                        px(dpi, 242.0),
+                        px(dpi, 736.0),
+                        px(dpi, 270.0),
+                    );
+                    let mut state_r = state_r;
+                    let state_text = if (*st).agent_enabled {
+                        "已开启：外部 Agent 可通过 MCP 读写配置"
+                    } else {
+                        "已关闭：外部 Agent 的 MCP 请求会被拒绝"
+                    };
+                    st_text(
+                        hdc,
+                        FONT_HINT,
+                        if (*st).agent_enabled { COLOR_OK } else { COLOR_ERR },
+                        state_text,
+                        &mut state_r,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+                    );
+                    let mcp_box = st_rc(px(dpi, 168.0), px(dpi, 274.0), px(dpi, 736.0), px(dpi, 482.0));
+                    FillRect(hdc, &mcp_box, BRUSH_FIELD as HBRUSH);
+                    let mcp_text = "在支持 MCP 的 Agent（如 Trae / Claude / Cursor 等）中添加 stdio 服务：\n• 点「打开 MCP 配置」会生成 mcp-config.json，command 自动写入当前 quicklaunch.exe 的完整路径\n• args 为 [\"mcp\"]\n\nAgent 可以帮你修改：\n• 参数：热键、最大结果数、扫描开始菜单/桌面、附加扫描目录\n• 网址书签：新增、修改、删除\n• 条目注解：显示名、标签、备注、分组、置顶、隐藏\n\n写入后约 1 秒内自动重载，无需重启。";
+                    let mut mr = st_rc(
+                        mcp_box.left + px(dpi, 12.0),
+                        mcp_box.top + px(dpi, 8.0),
+                        mcp_box.right - px(dpi, 12.0),
+                        mcp_box.bottom - px(dpi, 6.0),
+                    );
+                    st_text(
+                        hdc,
+                        FONT_LIST,
+                        COLOR_TEXT,
+                        &mcp_text,
+                        &mut mr,
+                        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "修改保存后自动生效；如果 Agent 在你打开设置窗口期间改了配置，关闭设置再重新打开即可看到最新值。",
+                        168.0,
+                        490.0,
+                        552.0,
+                        40.0,
+                    );
+                }
+                3 => {
+                    // 本地搜索：后端选择 + Everything 自动启动 + 自动探测状态 + 自定义路径
+                    let tr = st_rc(px(dpi, 168.0), px(dpi, 18.0), px(dpi, 440.0), px(dpi, 48.0));
+                    let mut tr = tr;
+                    st_text(
+                        hdc,
+                        FONT_SEARCH,
+                        COLOR_TEXT,
+                        "本地搜索",
+                        &mut tr,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "主窗口按 Tab 切到本地文件模式；默认 Arke，可切换后端与后台自启。",
+                        168.0,
+                        48.0,
+                        552.0,
+                        22.0,
+                    );
+                    st_draw_label(hdc, dpi, "搜索后端", 168.0, 72.0, 150.0, 20.0);
+                    let backend_labels = ["自动（推荐）", "仅 Everything", "仅 Arke"];
+                    for i in 0..3 {
+                        let r = st_backend_rect(dpi, i);
+                        st_draw_button(hdc, &r, backend_labels[i], (*st).file_backend == match i {
+                            0 => FileBackend::Auto,
+                            1 => FileBackend::Everything,
+                            _ => FileBackend::Arke,
+                        });
+                    }
+                    let ar = st_autostart_rect(dpi);
+                    st_draw_checkbox(
+                        hdc,
+                        dpi,
+                        &ar,
+                        "Everything 自动启动",
+                        (*st).auto_start_everything,
+                    );
+                    let arr = st_arke_autostart_rect(dpi);
+                    st_draw_checkbox(
+                        hdc,
+                        dpi,
+                        &arr,
+                        "Arke 自动后台启动（隐藏窗口）",
+                        (*st).auto_start_arke,
+                    );
+                    let pr = st_preview_check_rect(dpi);
+                    st_draw_checkbox(
+                        hdc,
+                        dpi,
+                        &pr,
+                        "在右侧显示详情与预览面板（应用/网址详情、本地文件预览）",
+                        (*st).show_preview,
+                    );
+
+                    // 检测状态（实时探测，不依赖已保存配置）
+                    let status_box = st_rc(px(dpi, 168.0), px(dpi, 208.0), px(dpi, 736.0), px(dpi, 290.0));
+                    FillRect(hdc, &status_box, BRUSH_FIELD as HBRUSH);
+                    let ev_path_live = get_text((*st).e_everything_path);
+                    let arke_path_live = get_text((*st).e_arke_path);
+                    let ev_exe = find_everything_exe(&ev_path_live);
+                    let ev_running = !find_everything_window().is_null();
+                    let (ev_text, ev_color) = if ev_running {
+                        (
+                            match &ev_exe {
+                                Some(p) => format!("Everything：运行中（已连接）— {}", p.display()),
+                                None => "Everything：运行中（已连接）".to_string(),
+                            },
+                            COLOR_OK,
+                        )
+                    } else if let Some(p) = &ev_exe {
+                        (format!("Everything：已安装但未运行 — {}", p.display()), COLOR_HINT)
+                    } else {
+                        (
+                            "Everything：未检测到（可留空自动探测，或手动填写 Everything.exe 路径）"
+                                .to_string(),
+                            COLOR_ERR,
+                        )
+                    };
+                    let mut er = st_rc(
+                        px(dpi, 180.0),
+                        px(dpi, 214.0),
+                        px(dpi, 724.0),
+                        px(dpi, 238.0),
+                    );
+                    st_text(
+                        hdc,
+                        FONT_HINT,
+                        ev_color,
+                        &ev_text,
+                        &mut er,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let (arke_text, arke_color) = match find_arke_exe(&arke_path_live) {
+                        Some(p) => (
+                            format!("Arke：已找到（需运行并开启索引）— {}", p.display()),
+                            COLOR_OK,
+                        ),
+                        None => (
+                            "Arke：未检测到（可留空自动探测，或手动填写 arke.exe 路径）".to_string(),
+                            COLOR_ERR,
+                        ),
+                    };
+                    let mut arr = st_rc(
+                        px(dpi, 180.0),
+                        px(dpi, 248.0),
+                        px(dpi, 724.0),
+                        px(dpi, 280.0),
+                    );
+                    st_text(
+                        hdc,
+                        FONT_HINT,
+                        arke_color,
+                        &arke_text,
+                        &mut arr,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    let ev_path_r = st_search_path_rect(sw, dpi, 0);
+                    let mut evp = st_rc(px(dpi, 168.0), ev_path_r.top, px(dpi, 294.0), ev_path_r.bottom);
+                    st_text(
+                        hdc,
+                        FONT_LIST,
+                        COLOR_TEXT,
+                        "Everything 路径",
+                        &mut evp,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "留空自动探测默认安装位置（含 Everything 1.5a）；自定义安装可填完整路径。",
+                        300.0,
+                        330.0,
+                        436.0,
+                        28.0,
+                    );
+                    let ar_path_r = st_search_path_rect(sw, dpi, 1);
+                    let mut arp = st_rc(px(dpi, 168.0), ar_path_r.top, px(dpi, 294.0), ar_path_r.bottom);
+                    st_text(
+                        hdc,
+                        FONT_LIST,
+                        COLOR_TEXT,
+                        "Arke 路径",
+                        &mut arp,
+                        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "留空自动探测 %LOCALAPPDATA%\\Programs\\Arke\\arke.exe。",
+                        300.0,
+                        400.0,
+                        436.0,
+                        24.0,
+                    );
+                    st_draw_hint(
+                        hdc,
+                        dpi,
+                        "点击底部「保存设置」后立即生效，不需要重启。默认使用 Arke：启动器启动时用 arke.exe --background 在后台拉起（隐藏窗口、不弹黑窗）；Everything 通过本机 IPC 查询，可在上方切换后端与自动启动开关。也可让 Agent 通过 MCP 修改这些字段。",
+                        168.0,
+                        446.0,
+                        552.0,
+                        70.0,
+                    );
+                }
+                _ => {}
+            }
+
+            // 底栏：分隔线 + 状态 + 取消/保存
+            let bar_top = sh - px(dpi, 56.0);
+            let line = st_rc(0, bar_top, sw, bar_top + 1);
+            FillRect(hdc, &line, BRUSH_DIVIDER as HBRUSH);
+            if !(&*st).status.is_empty() {
+                let sr = st_rc(
+                    px(dpi, 168.0),
+                    sh - px(dpi, 46.0),
+                    sw - px(dpi, 248.0),
+                    sh - px(dpi, 12.0),
+                );
+                let mut sr = sr;
+                let status_text = (&*st).status.clone();
+                st_text(
+                    hdc,
+                    FONT_HINT,
+                    if (*st).status_err { COLOR_ERR } else { COLOR_OK },
+                    &status_text,
+                    &mut sr,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            let sr = st_save_rect(sw, sh, dpi);
+            st_draw_button(hdc, &sr, "保存设置", true);
+            let cr = st_cancel_rect(sw, sh, dpi);
+            st_draw_button(hdc, &cr, "取消", false);
+
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn layout_window(hwnd: HWND, app: &App) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let dpi = app.dpi;
+    let l = MainLayout::compute(app, rc.right - rc.left, rc.bottom - rc.top, dpi);
+    if !app.edit.is_null() {
+        MoveWindow(app.edit, l.edit.left, l.edit.top, l.edit.right - l.edit.left, l.edit.bottom - l.edit.top, 1);
+    }
+    if !app.placeholder.is_null() {
+        MoveWindow(
+            app.placeholder,
+            l.placeholder.left,
+            l.placeholder.top,
+            l.placeholder.right - l.placeholder.left,
+            l.placeholder.bottom - l.placeholder.top,
+            1,
+        );
+    }
+    // 结果列表、标题栏、预览卡片与页脚全部由主窗口 WM_PAINT 自绘，没有其他子窗口。
+}
+
+// ======================= 主窗口绘制层：共享图元 / 顶栏 / 列表标题 / 预览卡片 / 底栏 =======================
+
+/// 圆角矩形填充（不描边）。
+unsafe fn ui_fill_round(hdc: HDC, rc: RECT, radius: i32, brush: isize) {
+    if rc.right <= rc.left || rc.bottom <= rc.top || brush == 0 {
+        return;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let d = (radius * 2).min(w).min(h).max(1);
+    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+    let old_pen = SelectObject(hdc, GetStockObject(8) as HGDIOBJ); // NULL_PEN
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, d, d);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+}
+
+/// 圆角矩形填充 + 描边（pen 为 0 时退化为纯填充）。
+unsafe fn ui_stroke_round(hdc: HDC, rc: RECT, radius: i32, brush: isize, pen: isize) {
+    if rc.right <= rc.left || rc.bottom <= rc.top || brush == 0 {
+        return;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let d = (radius * 2).min(w).min(h).max(1);
+    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+    let old_pen = SelectObject(hdc, if pen != 0 { pen as HGDIOBJ } else { GetStockObject(8) as HGDIOBJ });
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, d, d);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+}
+
+unsafe fn ui_text(hdc: HDC, font: isize, color: u32, text: &str, rc: RECT, flags: u32) {
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
+    }
+    let wt = wide(text);
+    let mut r = rc;
+    SelectObject(hdc, font as HGDIOBJ);
+    SetTextColor(hdc, color);
+    // 文本绘制入口统一显式设置透明背景：BeginPaint 新 HDC 默认是 OPAQUE + 白底，
+    // 局部重绘不经过顶栏时如果依赖前一次绘制遗留状态，会在浅灰文字后画出白块。
+    SetBkMode(hdc, TRANSPARENT as i32);
+    DrawTextW(hdc, wt.as_ptr(), -1, &mut r, flags);
+}
+
+/// 多行文本统一入口：自动换行 + 整行裁剪（不显示半截最后一行）。
+unsafe fn ui_text_wrapped(
+    hdc: HDC,
+    font: isize,
+    color: u32,
+    text: &str,
+    rc: RECT,
+) {
+    ui_text(
+        hdc,
+        font,
+        color,
+        text,
+        rc,
+        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
+    );
+}
+
+unsafe fn ui_measure_text(hdc: HDC, text: &str) -> i32 {
+    let wt = wide(text);
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    DrawTextW(hdc, wt.as_ptr(), -1, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    (rc.right - rc.left).max(0)
+}
+
+/// 预览卡片里的通用文件图标：圆角底座 + 文档轮廓 + 两行文本线。
+unsafe fn paint_file_preview_tile(hdc: HDC, tile: RECT, dpi: u32) {
+    ui_stroke_round(hdc, tile, px(dpi, 11.0), BRUSH_ICON_TILE, PEN_CARD_BORDER);
+    let doc_w = px(dpi, 14.0);
+    let doc_h = px(dpi, 18.0);
+    let left = (tile.left + tile.right - doc_w) / 2;
+    let top = (tile.top + tile.bottom - doc_h) / 2;
+    let doc = RECT { left, top, right: left + doc_w, bottom: top + doc_h };
+    ui_stroke_round(hdc, doc, px(dpi, 3.0), BRUSH_FIELD, PEN_ICON);
+    let old_pen = SelectObject(hdc, PEN_ICON as HGDIOBJ);
+    let lx0 = left + px(dpi, 3.0);
+    let lx1 = left + doc_w - px(dpi, 3.0);
+    let y1 = top + px(dpi, 7.0);
+    let y2 = top + px(dpi, 11.0);
+    MoveToEx(hdc, lx0, y1, ptr::null_mut());
+    LineTo(hdc, lx1, y1);
+    MoveToEx(hdc, lx0, y2, ptr::null_mut());
+    LineTo(hdc, lx1, y2);
+    SelectObject(hdc, old_pen);
+}
+
+unsafe fn paint_icon_tile(hdc: HDC, tile: RECT, icon: isize, dpi: u32, icon_logical: f32) {
+    ui_stroke_round(hdc, tile, px(dpi, 10.0), BRUSH_ICON_TILE, PEN_CARD_BORDER);
+    if icon != 0 {
+        let sz = px(dpi, icon_logical).max(1);
+        let x = (tile.left + tile.right - sz) / 2;
+        let y = (tile.top + tile.bottom - sz) / 2;
+        DrawIconEx(hdc, x, y, icon as HICON, sz, sz, 0, ptr::null_mut(), DI_NORMAL);
+    }
+}
+
+/// 顶栏：底部细分隔线、搜索图标与分段模式切换（应用与网址 / 本地文件）。
+unsafe fn paint_topbar(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLayout) {
+    let div = RECT { left: 0, top: l.header_divider_y, right: w, bottom: l.header_divider_y + 1 };
+    FillRect(hdc, &div, BRUSH_DIVIDER as HBRUSH);
+
+    // 搜索图标：圆 + 手柄
+    let cx = (l.search_icon.left + l.search_icon.right) / 2;
+    let cy = (l.search_icon.top + l.search_icon.bottom) / 2;
+    let rr = px(dpi, 6.5).max(4);
+    let old_pen = SelectObject(hdc, PEN_ICON as HGDIOBJ);
+    let old_brush = SelectObject(hdc, GetStockObject(5) as HGDIOBJ); // NULL_BRUSH
+    Ellipse(hdc, cx - rr, cy - rr, cx + rr, cy + rr);
+    MoveToEx(hdc, cx + (rr * 7 / 10), cy + (rr * 7 / 10), ptr::null_mut());
+    LineTo(hdc, cx + (rr * 16 / 10), cy + (rr * 16 / 10));
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+
+    // 分段模式切换
+    SetBkMode(hdc, TRANSPARENT as i32);
+    ui_stroke_round(hdc, l.mode_switch, px(dpi, 11.0), BRUSH_FIELD, PEN_CARD_BORDER);
+    let files = app.search_mode == SearchMode::Files;
+    let active = if files { l.mode_files } else { l.mode_normal };
+    ui_stroke_round(hdc, active, px(dpi, 8.0), BRUSH_SEG_ACTIVE, PEN_CARD_BORDER);
+    let center_flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    ui_text(
+        hdc,
+        if files { FONT_LIST } else { FONT_TITLE },
+        if files { COLOR_TEXT3 } else { COLOR_TEXT },
+        "应用与网址",
+        l.mode_normal,
+        center_flags,
+    );
+    ui_text(
+        hdc,
+        if files { FONT_TITLE } else { FONT_LIST },
+        if files { COLOR_TEXT } else { COLOR_TEXT3 },
+        "本地文件",
+        l.mode_files,
+        center_flags,
+    );
+}
+
+/// 列表标题栏右侧的文件排序按钮（仅本地文件模式显示）。
+fn file_sort_button_rect(l: &MainLayout, dpi: u32) -> RECT {
+    let r = l.list_meta;
+    let w = px(dpi, 128.0).min((r.right - r.left).max(px(dpi, 60.0)));
+    let h = px(dpi, 26.0).min((r.bottom - r.top).max(px(dpi, 18.0)));
+    let cy = (r.top + r.bottom) / 2;
+    RECT {
+        left: r.right - w,
+        top: cy - h / 2,
+        right: r.right,
+        bottom: cy - h / 2 + h,
+    }
+}
+
+/// 列表上方的小标题：来源/数量（本地文件模式同时显示当前检索后端与排序选择）。
+unsafe fn paint_list_meta(hdc: HDC, app: &App, dpi: u32, l: &MainLayout) {
+    let n = app.results.len();
+    // 结果管线会按 max_results 截断；达到上限时这里不能把截断后的数量说成“全部结果”。
+    let count_text = if n == 0 {
+        String::new()
+    } else if app.max_results > 0 && n >= app.max_results {
+        format!("显示前 {n} 项")
+    } else {
+        format!("{n} 项")
+    };
+    let label = if app.search_mode == SearchMode::Files {
+        let backend = match app.file_backend {
+            FileBackend::Arke => "Arke 索引",
+            FileBackend::Everything => "Everything 索引",
+            FileBackend::Auto => "自动索引",
+        };
+        if n == 0 {
+            format!("本地文件  ·  {backend}")
+        } else {
+            format!("本地文件  ·  {backend}  ·  {count_text}")
+        }
+    } else if n == 0 {
+        "应用与网址".to_string()
+    } else {
+        format!("应用与网址  ·  {count_text}")
+    };
+    let r = l.list_meta;
+    let cy = (r.top + r.bottom) / 2;
+    let dot = px(dpi, 6.0).max(3);
+    let dot_rc = RECT {
+        left: r.left + px(dpi, 2.0),
+        top: cy - dot / 2,
+        right: r.left + px(dpi, 2.0) + dot,
+        bottom: cy - dot / 2 + dot,
+    };
+    unsafe {
+        let old_brush = SelectObject(hdc, BRUSH_ACCENT as HGDIOBJ);
+        let old_pen = SelectObject(hdc, GetStockObject(8) as HGDIOBJ);
+        Ellipse(hdc, dot_rc.left, dot_rc.top, dot_rc.right, dot_rc.bottom);
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+    }
+    let files_mode = app.search_mode == SearchMode::Files;
+    let sort_rc = if files_mode {
+        Some(file_sort_button_rect(l, dpi))
+    } else {
+        None
+    };
+    let text_rc = RECT {
+        left: dot_rc.right + px(dpi, 8.0),
+        top: r.top,
+        right: sort_rc
+            .map(|sr| sr.left - px(dpi, 8.0))
+            .unwrap_or(r.right)
+            .max(dot_rc.right + px(dpi, 8.0)),
+        bottom: r.bottom,
+    };
+    ui_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT2,
+        &label,
+        text_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    if let Some(sr) = sort_rc {
+        ui_stroke_round(hdc, sr, px(dpi, 8.0), BRUSH_FIELD, PEN_CARD_BORDER);
+        let sort_text = format!("排序：{}", file_sort_label(app.file_sort));
+        let text_rc = RECT {
+            left: sr.left + px(dpi, 4.0),
+            top: sr.top,
+            right: (sr.right - px(dpi, 18.0)).max(sr.left + px(dpi, 4.0)),
+            bottom: sr.bottom,
+        };
+        ui_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT2,
+            &sort_text,
+            text_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        // 自绘向下小箭头，避免 ▾ 在部分中文字体里缺字显示成圆点。
+        let ax = sr.right - px(dpi, 12.0);
+        let ay = (sr.top + sr.bottom) / 2;
+        let half = px(dpi, 4.0).max(3);
+        let dh = px(dpi, 2.0).max(2);
+        let old_pen = SelectObject(hdc, PEN_ICON as HGDIOBJ);
+        MoveToEx(hdc, ax - half, ay - dh, ptr::null_mut());
+        LineTo(hdc, ax, ay + dh);
+        LineTo(hdc, ax + half, ay - dh);
+        SelectObject(hdc, old_pen);
+    }
+}
+
+/// 右侧面板「详情」区块：小号弱化标题 + 自动换行的正文。
+unsafe fn paint_detail_block(
+    hdc: HDC,
+    dpi: u32,
+    left: i32,
+    right: i32,
+    bottom: i32,
+    y: &mut i32,
+    label: &str,
+    value: &str,
+) {
+    if *y >= bottom || right <= left {
+        return;
+    }
+    ui_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        label,
+        RECT { left, top: *y, right, bottom: *y + px(dpi, 18.0) },
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    *y += px(dpi, 20.0);
+    if *y >= bottom {
+        return;
+    }
+    SelectObject(hdc, FONT_LIST as HGDIOBJ);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, COLOR_TEXT);
+    let vw = wide(value);
+    let mut measure = RECT { left, top: *y, right, bottom: 0 };
+    DrawTextW(
+        hdc,
+        vw.as_ptr(),
+        -1,
+        &mut measure,
+        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX | DT_CALCRECT,
+    );
+    let th = (measure.bottom - measure.top).max(px(dpi, 16.0));
+    let draw_bottom = (*y + th).min(bottom);
+    let draw_rc = RECT { left, top: *y, right, bottom: draw_bottom };
+    ui_text_wrapped(hdc, FONT_LIST, COLOR_TEXT, value, draw_rc);
+    *y = draw_bottom + px(dpi, 12.0);
+}
+
+unsafe fn paint_normal_item_details(hdc: HDC, app: &App, content_rc: RECT, dpi: u32) {
+    let Some(idx) = selected_result_index(app) else {
+        ui_text_wrapped(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            "输入关键词开始搜索；按 Tab 切换应用与本地文件",
+            content_rc,
+        );
+        return;
+    };
+    let Some(scored) = app.results.get(idx) else {
+        return;
+    };
+    let item = &scored.item;
+    let target = item.fact.target.trim();
+    let tags = if item.annotation.tags.is_empty() {
+        "未设置".to_string()
+    } else {
+        item.annotation.tags.join(" · ")
+    };
+    let note = item
+        .annotation
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未设置");
+    let mut state_parts: Vec<String> = Vec::new();
+    if item.annotation.pinned {
+        state_parts.push("置顶".to_string());
+    }
+    if item.annotation.hidden {
+        state_parts.push("隐藏".to_string());
+    }
+    let left = content_rc.left;
+    let right = content_rc.right;
+    let bottom = content_rc.bottom;
+    let mut y = content_rc.top;
+    paint_detail_block(
+        hdc,
+        dpi,
+        left,
+        right,
+        bottom,
+        &mut y,
+        "启动目标",
+        if target.is_empty() { "（空）" } else { target },
+    );
+    paint_detail_block(hdc, dpi, left, right, bottom, &mut y, "标签", &tags);
+    paint_detail_block(hdc, dpi, left, right, bottom, &mut y, "备注", note);
+    if let Some(group) = item
+        .annotation
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        paint_detail_block(hdc, dpi, left, right, bottom, &mut y, "分组", group);
+    }
+    if !state_parts.is_empty() {
+        paint_detail_block(
+            hdc,
+            dpi,
+            left,
+            right,
+            bottom,
+            &mut y,
+            "状态",
+            &state_parts.join(" · "),
+        );
+    }
+}
+
+/// 预览区底部主/次操作按钮：应用与网址只有「打开」，本地文件另有「在文件夹中显示」。
+unsafe fn paint_preview_buttons(
+    hdc: HDC,
+    app: &App,
+    l: &MainLayout,
+    dpi: u32,
+    files_mode: bool,
+) {
+    let Some(pr) = l.preview else { return };
+    let (primary, secondary) = if files_mode {
+        match l.preview_buttons(dpi, true) {
+            Some(pair) => (pair.0, Some(pair.1)),
+            None => return,
+        }
+    } else {
+        if selected_result_index(app).is_none() {
+            return;
+        }
+        let pad = px(dpi, 16.0);
+        let btn_h = px(dpi, 36.0);
+        let bottom = pr.bottom - px(dpi, 14.0);
+        (
+            RECT {
+                left: pr.left + pad,
+                top: bottom - btn_h,
+                right: pr.right - pad,
+                bottom,
+            },
+            None,
+        )
+    };
+    SetBkMode(hdc, TRANSPARENT as i32);
+    ui_fill_round(hdc, primary, px(dpi, 9.0), BRUSH_ACCENT_BTN);
+    ui_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT,
+        if files_mode { "打开  ↵" } else { "打开  ↵" },
+        primary,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    if let Some(sec) = secondary {
+        ui_stroke_round(hdc, sec, px(dpi, 9.0), BRUSH_FIELD, PEN_CARD_BORDER);
+        ui_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT2,
+            "在文件夹中显示",
+            sec,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+/// 自绘右侧卡片：应用/网址显示详情，本地文件显示预览（标题、元信息、标签、文本/图片/提示）。
+unsafe fn paint_preview_panel(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLayout) {
+    let Some(r) = l.preview else { return };
+    SetBkMode(hdc, TRANSPARENT as i32);
+
+    // 列表与预览卡片之间的分界线（可拖动把手）
+    let split_x = (l.splitter.left + l.splitter.right) / 2;
+    let split_line = RECT { left: split_x, top: r.top, right: split_x + 1, bottom: r.bottom };
+    FillRect(
+        hdc,
+        &split_line,
+        if PANEL_DRAGGING { BRUSH_ACCENT } else { BRUSH_DIVIDER } as HBRUSH,
+    );
+    let grip_w = px(dpi, 4.0).max(2);
+    let grip_h = px(dpi, 40.0);
+    let grip_cy = (r.top + r.bottom) / 2;
+    let grip = RECT {
+        left: split_x - grip_w / 2,
+        top: grip_cy - grip_h / 2,
+        right: split_x - grip_w / 2 + grip_w,
+        bottom: grip_cy - grip_h / 2 + grip_h,
+    };
+    ui_fill_round(
+        hdc,
+        grip,
+        grip_w / 2,
+        if PANEL_DRAGGING { BRUSH_ACCENT } else { BRUSH_CHIP },
+    );
+
+    // 卡片本体
+    ui_stroke_round(hdc, r, px(dpi, 14.0), BRUSH_CARD, PEN_CARD_BORDER);
+
+    let files_mode = app.search_mode == SearchMode::Files;
+    let empty_state = if files_mode {
+        app.results.is_empty()
+    } else {
+        selected_result_index(app).is_none()
+    };
+    if empty_state {
+        // 空态直接给轻量引导，不复用“详情/预览”卡片，避免出现空标签、Q 图标和假详情标题。
+        let pad = px(dpi, 24.0);
+        let inner = RECT {
+            left: r.left + pad,
+            top: r.top + pad,
+            right: r.right - pad,
+            bottom: r.bottom - pad,
+        };
+        let title = if files_mode {
+            "输入关键词搜索本地文件"
+        } else {
+            "输入关键词搜索应用与网址"
+        };
+        let hint = if files_mode {
+            "支持文件名、扩展名与中文拼音首字母；按 Tab 切回应用与网址"
+        } else {
+            "按 Tab 切换到本地文件搜索"
+        };
+        let title_h = px(dpi, 28.0);
+        let title_rc = RECT {
+            left: inner.left,
+            top: inner.top + px(dpi, 24.0),
+            right: inner.right,
+            bottom: inner.top + px(dpi, 24.0) + title_h,
+        };
+        ui_text(
+            hdc,
+            FONT_PANEL,
+            COLOR_TEXT2,
+            title,
+            title_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        let hint_rc = RECT {
+            left: inner.left,
+            top: title_rc.bottom + px(dpi, 10.0),
+            right: inner.right,
+            bottom: (title_rc.bottom + px(dpi, 10.0) + px(dpi, 70.0)).min(inner.bottom),
+        };
+        if hint_rc.bottom > hint_rc.top {
+            ui_text_wrapped(hdc, FONT_HINT, COLOR_TEXT3, hint, hint_rc);
+        }
+        return;
+    }
+    let mut chip_label = String::new();
+    let (title_text, meta_text) = if files_mode {
+        let title = if app.preview_title.is_empty() {
+            "预览".to_string()
+        } else {
+            app.preview_title.clone()
+        };
+        let ext = Path::new(&app.preview_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "文件".to_string());
+        chip_label = ext;
+        (title, app.preview_meta.clone())
+    } else if let Some(item) = selected_result_index(app)
+        .and_then(|i| app.results.get(i))
+        .map(|s| &s.item)
+    {
+        let kind = match item.fact.kind {
+            EntryKind::Program => "应用",
+            EntryKind::Url => "网址",
+            EntryKind::File => "本地文件",
+        };
+        let source = match item.fact.source.trim() {
+            "" => "",
+            "shortcut" => "快捷方式",
+            "url" => "",
+            other => other,
+        };
+        chip_label = kind.to_string();
+        let meta = if source.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind}  ·  {source}")
+        };
+        (item.display_name().to_string(), meta)
+    } else {
+        chip_label = "详情".to_string();
+        ("详情".to_string(), String::new())
+    };
+
+    let pad = px(dpi, 16.0);
+    let tile_sz = px(dpi, 40.0);
+    let tile = RECT {
+        left: r.left + pad,
+        top: r.top + pad,
+        right: r.left + pad + tile_sz,
+        bottom: r.top + pad + tile_sz,
+    };
+    if files_mode {
+        paint_file_preview_tile(hdc, tile, dpi);
+    } else {
+        let mut icon = selected_result_index(app)
+            .and_then(|i| app.icons.get(i))
+            .and_then(|o| o.as_ref())
+            .map(|o| o.raw())
+            .unwrap_or(0);
+        if icon == 0 {
+            icon = app.app_icon.as_ref().map(|o| o.raw()).unwrap_or(0);
+        }
+        paint_icon_tile(hdc, tile, icon, dpi, 24.0);
+    }
+
+    let title_left = tile.right + px(dpi, 12.0);
+    let title_rc = RECT {
+        left: title_left,
+        top: r.top + pad,
+        right: r.right - pad,
+        bottom: r.top + pad + px(dpi, 24.0),
+    };
+    ui_text(
+        hdc,
+        FONT_PANEL,
+        COLOR_TEXT,
+        &title_text,
+        title_rc,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    let meta_rc = RECT {
+        left: title_left,
+        top: title_rc.bottom,
+        right: r.right - pad,
+        bottom: title_rc.bottom + px(dpi, 20.0),
+    };
+    ui_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        &meta_text,
+        meta_rc,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    // 标签胶囊
+    let chip_top = tile.bottom + px(dpi, 10.0);
+    let chip_h = px(dpi, 22.0);
+    let mut chip_x = r.left + pad;
+    if !chip_label.is_empty() {
+        let tw = ui_measure_text(hdc, &chip_label);
+        let cw = (tw + px(dpi, 16.0)).max(px(dpi, 40.0));
+        let chip = RECT {
+            left: chip_x,
+            top: chip_top,
+            right: chip_x + cw,
+            bottom: chip_top + chip_h,
+        };
+        ui_stroke_round(hdc, chip, px(dpi, 6.0), BRUSH_ACCENT_DIM, PEN_SELECTED_BORDER);
+        ui_text(
+            hdc,
+            FONT_HINT,
+            COLOR_ACCENT,
+            &chip_label,
+            chip,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        chip_x = chip.right + px(dpi, 6.0);
+    }
+    if files_mode {
+        let sec_label = "只读预览";
+        let tw = ui_measure_text(hdc, sec_label);
+        let cw = (tw + px(dpi, 16.0)).max(px(dpi, 40.0));
+        let chip = RECT {
+            left: chip_x,
+            top: chip_top,
+            right: chip_x + cw,
+            bottom: chip_top + chip_h,
+        };
+        ui_stroke_round(hdc, chip, px(dpi, 6.0), BRUSH_CHIP, PEN_CARD_BORDER);
+        ui_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            sec_label,
+            chip,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
+    let body_top = chip_top + chip_h + px(dpi, 14.0);
+    let actions_reserve = if files_mode {
+        px(dpi, 62.0)
+    } else {
+        px(dpi, 60.0)
+    };
+    let body_bottom = (r.bottom - actions_reserve).max(body_top + px(dpi, 40.0));
+    let body_rc = RECT {
+        left: r.left + pad,
+        top: body_top,
+        right: r.right - pad,
+        bottom: body_bottom,
+    };
+    if body_rc.bottom <= body_rc.top || body_rc.right <= body_rc.left {
+        return;
+    }
+
+    if !files_mode {
+        paint_normal_item_details(hdc, app, body_rc, dpi);
+        paint_preview_buttons(hdc, app, l, dpi, false);
+        return;
+    }
+
+    let stage_round = px(dpi, 10.0);
+    let inner_pad = px(dpi, 10.0);
+    match &app.preview_content {
+        PreviewContent::None | PreviewContent::Loading => {
+            ui_stroke_round(hdc, body_rc, stage_round, BRUSH_STAGE, PEN_CARD_BORDER);
+            let msg = if matches!(app.preview_content, PreviewContent::Loading) {
+                "正在加载预览…"
+            } else {
+                "选中文件后在这里显示预览"
+            };
+            ui_text(
+                hdc,
+                FONT_HINT,
+                COLOR_TEXT3,
+                msg,
+                RECT {
+                    left: body_rc.left + inner_pad,
+                    top: body_rc.top + inner_pad,
+                    right: body_rc.right - inner_pad,
+                    bottom: body_rc.bottom - inner_pad,
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        PreviewContent::Info(info) => {
+            ui_stroke_round(hdc, body_rc, stage_round, BRUSH_STAGE, PEN_CARD_BORDER);
+            ui_text_wrapped(
+                hdc,
+                FONT_HINT,
+                COLOR_TEXT2,
+                info,
+                RECT {
+                    left: body_rc.left + inner_pad,
+                    top: body_rc.top + inner_pad,
+                    right: body_rc.right - inner_pad,
+                    bottom: body_rc.bottom - inner_pad,
+                },
+            );
+        }
+        PreviewContent::Text(text) => {
+            ui_stroke_round(hdc, body_rc, stage_round, BRUSH_STAGE, PEN_CARD_BORDER);
+            ui_text_wrapped(
+                hdc,
+                FONT_LIST,
+                COLOR_TEXT2,
+                text,
+                RECT {
+                    left: body_rc.left + inner_pad,
+                    top: body_rc.top + inner_pad,
+                    right: body_rc.right - inner_pad,
+                    bottom: body_rc.bottom - inner_pad,
+                },
+            );
+        }
+        PreviewContent::Image { hbmp, w: iw, h: ih } => {
+            let avail_h = (body_rc.bottom - body_rc.top).max(1);
+            let want_stage_h = px(dpi, 184.0).min((avail_h - px(dpi, 56.0)).max(px(dpi, 90.0)));
+            let stage = RECT {
+                left: body_rc.left,
+                top: body_rc.top,
+                right: body_rc.right,
+                bottom: body_rc.top + want_stage_h,
+            };
+            ui_stroke_round(hdc, stage, stage_round, BRUSH_STAGE, PEN_CARD_BORDER);
+            let bmp = hbmp.raw();
+            if bmp != 0 && *iw > 0 && *ih > 0 {
+                let cw = (stage.right - stage.left - inner_pad * 2).max(1);
+                let ch = (stage.bottom - stage.top - inner_pad * 2).max(1);
+                let scale = (cw as f32 / *iw as f32).min(ch as f32 / *ih as f32).min(1.0);
+                let dw = ((*iw as f32 * scale).round() as i32).max(1);
+                let dh = ((*ih as f32 * scale).round() as i32).max(1);
+                let dx = stage.left + (stage.right - stage.left - dw) / 2;
+                let dy = stage.top + (stage.bottom - stage.top - dh) / 2;
+                let mem = OwnedMemDc::from_raw(CreateCompatibleDC(hdc));
+                if !mem.is_null() {
+                    let old = SelectObject(mem.raw(), bmp as HGDIOBJ);
+                    StretchBlt(hdc, dx, dy, dw, dh, mem.raw(), 0, 0, *iw, *ih, SRCCOPY);
+                    SelectObject(mem.raw(), old);
+                }
+            }
+            // 图片下方：路径与信息两行（空间足够才显示，避免小窗口挤压）
+            let details_top = stage.bottom + px(dpi, 12.0);
+            if body_rc.bottom - details_top >= px(dpi, 44.0) {
+                let row_h = px(dpi, 22.0);
+                let label_w = px(dpi, 44.0);
+                let mut y = details_top;
+                if !app.preview_path.is_empty() {
+                    let row = RECT { left: body_rc.left, top: y, right: body_rc.right, bottom: y + row_h };
+                    ui_text(
+                        hdc,
+                        FONT_HINT,
+                        COLOR_TEXT3,
+                        "位置",
+                        RECT { left: row.left, top: row.top, right: row.left + label_w, bottom: row.bottom },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    ui_text(
+                        hdc,
+                        FONT_HINT,
+                        COLOR_TEXT2,
+                        &app.preview_path,
+                        RECT { left: row.left + label_w, top: row.top, right: row.right, bottom: row.bottom },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                    );
+                    y += row_h;
+                }
+                if !app.preview_meta.is_empty() && y + row_h <= body_rc.bottom {
+                    ui_text(
+                        hdc,
+                        FONT_HINT,
+                        COLOR_TEXT3,
+                        "信息",
+                        RECT { left: body_rc.left, top: y, right: body_rc.left + label_w, bottom: y + row_h },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    ui_text(
+                        hdc,
+                        FONT_HINT,
+                        COLOR_TEXT2,
+                        &app.preview_meta,
+                        RECT { left: body_rc.left + label_w, top: y, right: body_rc.right, bottom: y + row_h },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
+    }
+    paint_preview_buttons(hdc, app, l, dpi, true);
+}
+
+/// 底栏：细分隔线 + 键帽式快捷键提示 + 右侧「设置 / 锁定」胶囊按钮。
+unsafe fn paint_footer(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLayout) {
+    let line = RECT { left: 0, top: l.footer.top, right: w, bottom: l.footer.top + 1 };
+    FillRect(hdc, &line, BRUSH_DIVIDER as HBRUSH);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SelectObject(hdc, FONT_HINT as HGDIOBJ);
+
+    let cy = (l.footer.top + l.footer.bottom) / 2;
+    let key_h = px(dpi, 22.0);
+    let mut x = px(dpi, 16.0);
+    let right_limit = l.settings_btn.left - px(dpi, 12.0);
+    let groups: &[(&[&str], &str)] = &[
+        (&["↑", "↓"], "选择"),
+        (&["Enter"], "打开"),
+        (&["Tab"], "切换"),
+        (&["Ctrl+D"], "面板"),
+        (&["Esc"], "关闭"),
+    ];
+    for (keys, label) in groups {
+        let mut group_w = 0;
+        for k in keys.iter() {
+            group_w += (ui_measure_text(hdc, k) + px(dpi, 12.0)).max(px(dpi, 22.0)) + px(dpi, 3.0);
+        }
+        group_w += px(dpi, 2.0) + ui_measure_text(hdc, label) + px(dpi, 4.0);
+        if x + group_w > right_limit {
+            break;
+        }
+        for k in keys.iter() {
+            let kw = (ui_measure_text(hdc, k) + px(dpi, 12.0)).max(px(dpi, 22.0));
+            let rc = RECT { left: x, top: cy - key_h / 2, right: x + kw, bottom: cy - key_h / 2 + key_h };
+            ui_stroke_round(hdc, rc, px(dpi, 5.0), BRUSH_KEYCAP, PEN_CARD_BORDER);
+            ui_text(
+                hdc,
+                FONT_HINT,
+                COLOR_TEXT2,
+                k,
+                rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            x = rc.right + px(dpi, 3.0);
+        }
+        x += px(dpi, 2.0);
+        let lw = ui_measure_text(hdc, label);
+        let lr = RECT { left: x, top: cy - key_h / 2, right: x + lw + px(dpi, 4.0), bottom: cy - key_h / 2 + key_h };
+        ui_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            label,
+            lr,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        x = lr.right + px(dpi, 14.0);
+    }
+
+    ui_stroke_round(hdc, l.settings_btn, px(dpi, 9.0), BRUSH_FIELD, PEN_CARD_BORDER);
+    ui_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT2,
+        "设置",
+        l.settings_btn,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let pinned = app.pinned;
+    ui_stroke_round(
+        hdc,
+        l.lock_btn,
+        px(dpi, 9.0),
+        if pinned { BRUSH_LOCK_BG } else { BRUSH_FIELD },
+        PEN_CARD_BORDER,
+    );
+    ui_text(
+        hdc,
+        FONT_HINT,
+        if pinned { COLOR_LOCK_ON } else { COLOR_TEXT2 },
+        if pinned { "已锁定" } else { "锁定" },
+        l.lock_btn,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+/// MCP / 外部工具修改 config.toml / urls.json / catalog.json 后，从磁盘重载并热应用。
+unsafe fn reload_from_disk(hwnd: HWND, app: &mut App) {
+    let dir = ql_data_dir();
+    let cfg = Config::load(&dir.join("config.toml")).unwrap_or_else(|_| Config::default());
+    let url_entries = read_url_entries(&dir.join(&cfg.scan.url_file));
+    let roots: Vec<PathBuf> = cfg.scan.extra_folders.iter().map(PathBuf::from).collect();
+    let short_facts = scan_shortcuts(&roots, cfg.scan.start_menu, cfg.scan.desktop);
+    let url_facts = UrlProvider {
+        entries: url_entries.clone(),
+    }
+    .collect();
+
+    let store = CatalogStore::new(dir.join("catalog.json"));
+    let mut catalog = match store.load() {
+        Ok(c) => c,
+        Err(_) => std::mem::replace(&mut app.catalog, Catalog::default()),
+    };
+    let targets: HashSet<String> = url_entries
+        .iter()
+        .filter(|e| !e.url.trim().is_empty())
+        .map(|e| e.url.clone())
+        .collect();
+    catalog
+        .items
+        .retain(|it| it.fact.source != "url" || targets.contains(&it.fact.target));
+    catalog.upsert_facts(short_facts);
+    catalog.upsert_facts(url_facts);
+    for e in &url_entries {
+        if e.url.trim().is_empty() {
+            continue;
+        }
+        let id = ItemId::new("url", &e.url);
+        let mut ann = catalog.annotation(&id).cloned().unwrap_or_default();
+        ann.tags = e.tags.clone();
+        ann.note = e.note.clone();
+        catalog.set_annotation(&id, ann);
+    }
+    app.catalog = catalog;
+    app.max_results = cfg.search.max_results;
+    app.file_backend = cfg.search.file_backend;
+    app.file_sort = cfg.search.file_sort;
+    app.everything_path = cfg.search.everything_path.clone();
+    app.arke_path = cfg.search.arke_path.clone();
+    app.auto_start_arke = cfg.search.auto_start_arke;
+    app.auto_start_everything = cfg.search.auto_start_everything;
+    app.file_autostart_attempted = false;
+    app.file_retry_left = 0;
+    KillTimer(hwnd, TIMER_FILE_RETRY);
+
+    // 重新注册热键；被占用则回退低层键盘钩子
+    UnregisterHotKey(hwnd, HOTKEY_ID);
+    if HOTKEY_HOOK != 0 {
+        UnhookWindowsHookEx(HOTKEY_HOOK as HHOOK);
+        HOTKEY_HOOK = 0;
+    }
+    if register_hotkey(hwnd, &cfg.hotkey.modifiers, &cfg.hotkey.key).is_err() {
+        let _ = install_keyboard_hook(&cfg.hotkey.modifiers, &cfg.hotkey.key);
+    }
+
+    // 清理网址图标内存缓存；新增缺图标的网址后台拉取
+    app.icon_store.remove_url_icons();
+    app.icons = vec![None; app.results.len()];
+    for e in &url_entries {
+        if !e.url.trim().is_empty()
+            && !url_icon_cache_path(&e.url).exists()
+            && !app.fetching.contains(&e.url)
+        {
+            app.fetching.insert(e.url.clone());
+            spawn_favicon_fetch(hwnd, e.url.clone());
+        }
+    }
+    let _ = store.save(&app.catalog);
+    // 配置变化（含 MCP/外部工具改写）同步详情行开关与窗口模糊效果，并按新行高重新布局
+    app.show_details = cfg.ui.show_details;
+    app.preview_enabled = cfg.ui.show_preview;
+    app.glass = cfg.appearance.glass;
+    apply_glass_mode(hwnd, cfg.appearance.glass);
+    refresh_list(app);
+    layout_window(hwnd, &*app);
+    InvalidateRect(hwnd, ptr::null(), 1);
+}
+
+fn rect_overlaps(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+/// 自绘虚拟结果列表：只绘制当前可见行，文本/详情/目录全部取 populating 时缓存的宽字符串，
+/// 图标只读后台线程填好的缓存；绘制过程零 Shell 调用、零临时字符串分配。
+unsafe fn ui_text_wide(hdc: HDC, font: isize, color: u32, text: &[u16], rc: RECT, flags: u32) {
+    if rc.right <= rc.left || rc.bottom <= rc.top || text.is_empty() {
+        return;
+    }
+    let mut r = rc;
+    SelectObject(hdc, font as HGDIOBJ);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    DrawTextW(hdc, text.as_ptr(), -1, &mut r, flags);
+}
+
+unsafe fn paint_results_list(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLayout) {
+    let r = l.list;
+    let rw = r.right - r.left;
+    let rh = r.bottom - r.top;
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    let saved = SaveDC(hdc);
+    if saved == 0 {
+        return;
+    }
+    IntersectClipRect(hdc, r.left, r.top, r.right, r.bottom);
+    SetBkMode(hdc, TRANSPARENT as i32);
+
+    if app.results.is_empty() || app.list_rows.is_empty() {
+        if !app.empty_hint_text.is_empty() {
+            let bw = (rw - px(dpi, 32.0)).clamp(px(dpi, 160.0), px(dpi, 360.0));
+            let bh = px(dpi, 100.0).min((rh - px(dpi, 12.0)).max(px(dpi, 56.0)));
+            let cy = r.top + (rh - bh) / 2;
+            let box_rc = RECT {
+                left: r.left + (rw - bw) / 2,
+                top: cy,
+                right: r.left + (rw - bw) / 2 + bw,
+                bottom: cy + bh,
+            };
+            ui_stroke_round(hdc, box_rc, px(dpi, 12.0), BRUSH_FIELD, PEN_CARD_BORDER);
+            let text_rc = RECT {
+                left: box_rc.left + px(dpi, 12.0),
+                top: box_rc.top,
+                right: box_rc.right - px(dpi, 12.0),
+                bottom: box_rc.bottom,
+            };
+            ui_text(
+                hdc,
+                FONT_HINT,
+                COLOR_TEXT3,
+                &app.empty_hint_text,
+                text_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        RestoreDC(hdc, saved);
+        return;
+    }
+
+    let row_h = list_row_height(dpi, app.show_details).max(1);
+    let visible = (((rh / row_h).max(1)) as usize).max(1);
+    let count = app.results.len();
+    let top = app.top_index.min(count.saturating_sub(visible));
+    let end = (top + visible).min(count);
+    let selected_index = app.selected_index.min(count - 1);
+    let dimmed = !app.prev_empty || app.ime_composing;
+    let detailed = app.show_details;
+    let tile_sz = if detailed { px(dpi, 36.0) } else { px(dpi, 28.0) };
+    let icon_sz = if detailed { 20.0 } else { 16.0 };
+
+    for idx in top..end {
+        let row_top = r.top + ((idx - top) as i32) * row_h;
+        let selected = idx == selected_index;
+        if selected {
+            let card = RECT {
+                left: r.left + px(dpi, 2.0),
+                top: row_top + px(dpi, 3.0),
+                right: r.right - px(dpi, 2.0),
+                bottom: row_top + row_h - px(dpi, 3.0),
+            };
+            ui_stroke_round(hdc, card, px(dpi, 10.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
+            let ind_h = px(dpi, 26.0).min(card.bottom - card.top - px(dpi, 16.0)).max(px(dpi, 10.0));
+            let ind = RECT {
+                left: card.left + px(dpi, 4.0),
+                top: (card.top + card.bottom - ind_h) / 2,
+                right: card.left + px(dpi, 7.0),
+                bottom: (card.top + card.bottom - ind_h) / 2 + ind_h,
+            };
+            ui_fill_round(hdc, ind, px(dpi, 1.5), BRUSH_ACCENT);
+        }
+        let Some(view) = app.list_rows.get(idx) else {
+            continue;
+        };
+        let mut ic = app
+            .icons
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .map(|o| o.raw())
+            .unwrap_or(0);
+        if ic == 0 {
+            ic = app.app_icon.as_ref().map(|o| o.raw()).unwrap_or(0);
+        }
+        let tile_top = row_top + (row_h - tile_sz) / 2;
+        let tile = RECT {
+            left: r.left + px(dpi, 12.0),
+            top: tile_top,
+            right: r.left + px(dpi, 12.0) + tile_sz,
+            bottom: tile_top + tile_sz,
+        };
+        paint_icon_tile(hdc, tile, ic, dpi, icon_sz);
+
+        let title_color = if selected {
+            if dimmed { COLOR_TEXT_SELECTED_DIM } else { COLOR_TEXT }
+        } else if dimmed {
+            COLOR_TEXT_DIM
+        } else {
+            COLOR_TEXT
+        };
+        let detail_color = if selected {
+            if dimmed { COLOR_HINT_DIM } else { COLOR_TEXT_SELECTED_DIM }
+        } else if dimmed {
+            COLOR_HINT_DIM
+        } else {
+            COLOR_HINT
+        };
+        let text_left = tile.right + px(dpi, 12.0);
+        let text_right = r.right - px(dpi, 14.0);
+        if detailed {
+            // 详情模式：第一行名称（半粗），第二行弱化显示目标路径/网址 + 标签 + 备注
+            let title_rc = RECT {
+                left: text_left,
+                top: row_top + px(dpi, 8.0),
+                right: text_right,
+                bottom: row_top + px(dpi, 31.0),
+            };
+            ui_text_wide(
+                hdc,
+                FONT_TITLE,
+                title_color,
+                &view.title,
+                title_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            if !view.detail.is_empty() {
+                let detail_rc = RECT {
+                    left: text_left,
+                    top: row_top + px(dpi, 30.0),
+                    right: text_right,
+                    bottom: row_top + row_h - px(dpi, 6.0),
+                };
+                let detail_flags = if view.is_file {
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_PATH_ELLIPSIS
+                } else {
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS
+                };
+                ui_text_wide(
+                    hdc,
+                    FONT_HINT,
+                    detail_color,
+                    &view.detail,
+                    detail_rc,
+                    detail_flags,
+                );
+            }
+        } else if view.is_file {
+            // 紧凑模式本地文件：左侧文件名，右侧弱化显示所在目录
+            let avail_w = (text_right - text_left).max(1);
+            let mid = text_left + ((avail_w * 55 / 100).max(px(dpi, 60.0)));
+            let name_rc = RECT {
+                left: text_left,
+                top: row_top,
+                right: mid,
+                bottom: row_top + row_h,
+            };
+            ui_text_wide(
+                hdc,
+                FONT_LIST,
+                title_color,
+                &view.title,
+                name_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            if !view.dir.is_empty() && text_right - mid > px(dpi, 24.0) {
+                let dir_rc = RECT {
+                    left: mid + px(dpi, 8.0),
+                    top: row_top,
+                    right: text_right,
+                    bottom: row_top + row_h,
+                };
+                ui_text_wide(
+                    hdc,
+                    FONT_HINT,
+                    detail_color,
+                    &view.dir,
+                    dir_rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                );
+            }
+        } else {
+            let title_rc = RECT {
+                left: text_left,
+                top: row_top,
+                right: text_right,
+                bottom: row_top + row_h,
+            };
+            ui_text_wide(
+                hdc,
+                FONT_LIST,
+                title_color,
+                &view.title,
+                title_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+    }
+    RestoreDC(hdc, saved);
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Explorer 重启后任务栏会广播 TaskbarCreated，重新添加托盘图标
+    if TASKBAR_CREATED_MSG != 0 && msg == TASKBAR_CREATED_MSG {
+        let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if !app.is_null() {
+            (*app).tray_added = false;
+            tray_add(hwnd, &mut *app);
+        }
+        return 0;
+    }
+    match msg {
+        WM_COPYDATA => {
+            // Everything 异步回投的 LISTW 结果（仅接受当前挂起查询的回复号）
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() && lparam != 0 {
+                let cds = &*(lparam as *const COPYDATASTRUCT);
+                if (*app).file_expected != 0 && cds.dwData as u32 == (*app).file_expected {
+                    handle_everything_reply(&mut *app, cds);
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ERASEBKGND => 1,
+        WM_CREATE => {
+            let cs = lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+            let app = (*cs).lpCreateParams as *mut App;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
+            APP_PTR = app as isize;
+
+            let dpi = GetDpiForWindow(hwnd);
+            (*app).dpi = if dpi == 0 { 96 } else { dpi };
+
+            // 所有常驻 GDI 资源由 App.theme 统一持有，WM_DESTROY 后随 App 析构释放。
+            (*app).theme = Some(UiTheme::new((*app).dpi));
+
+            let edit_style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32;
+            let edit = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                wide("").as_ptr(),
+                edit_style,
+                0,
+                0,
+                100,
+                30,
+                hwnd,
+                EDIT_ID as i32 as *mut std::ffi::c_void,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            // 搜索框占位提示：透明背景 STATIC 叠在编辑框上方，独立窗口绘制，
+            // 不受 EDIT 局部重绘/光标/输入法裁剪影响；点击命中测试返回 HTTRANSPARENT 穿透给编辑框。
+            let placeholder = CreateWindowExW(
+                WS_EX_TRANSPARENT,
+                wide("STATIC").as_ptr(),
+                wide("搜索应用、网址…").as_ptr(),
+                (WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_NOPREFIX) as u32,
+                0,
+                0,
+                100,
+                34,
+                hwnd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+
+            SendMessageW(edit, WM_SETFONT, FONT_SEARCH as WPARAM, 1);
+            SendMessageW(placeholder, WM_SETFONT, FONT_SEARCH as WPARAM, 1);
+
+            (*app).edit = edit;
+            (*app).placeholder = placeholder;
+            let ph_orig = SetWindowLongPtrW(
+                placeholder,
+                GWLP_WNDPROC,
+                placeholder_proc as *const () as usize as isize,
+            );
+            (*app).placeholder_orig_proc = ph_orig;
+            let orig = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as usize as isize);
+            (*app).edit_orig_proc = orig;
+
+            layout_window(hwnd, &*app);
+            // 托盘图标（左键打开搜索，右键菜单可退出）
+            tray_add(hwnd, &mut *app);
+            // 每秒检查一次 reload.signal：MCP/外部修改配置后自动重载
+            SetTimer(hwnd, TIMER_RELOAD, 800, None);
+            LAST_RELOAD_STAMP = std::fs::metadata(web::reload_signal_path())
+                .and_then(|m| m.modified())
+                .ok();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SIZE => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                list_clamp_state(&mut *app);
+                layout_window(hwnd, &*app);
+                ensure_visible_icons(&mut *app);
+                // 尺寸变化（缩放/DPI 切换/外部改动）后把窗口夹回所在显示器工作区
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                clamp_to_monitor(hwnd, mon);
+                // 缩放后列表/编辑框会移走，主窗口新露出的区域（底部提示栏、分隔条）必须整体重绘，
+                // 否则会残留旧尺寸下的提示文字和「锁定」按钮像素。
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DPICHANGED => {
+            // 拖到不同缩放的显示器上：换新 DPI 重建字体，套用系统建议矩形，再按当前屏幕重新居中。
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                let new_dpi = (wparam & 0xFFFF) as u32;
+                let suggested = if lparam != 0 {
+                    Some(*(lparam as *const RECT))
+                } else {
+                    None
+                };
+                apply_dpi_change(hwnd, &mut *app, new_dpi, suggested);
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            // 四边/四角 5px 用于缩放；右下角锁定按钮保持可点击；
+            // 顶部细条、搜索框与列表之间的分隔条、底部提示栏（锁定按钮除外）留作拖拽区。
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            let dpi = if app.is_null() { 96 } else { (*app).dpi };
+            let mut pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            if ScreenToClient(hwnd, &mut pt) != 0 {
+                let border = px(dpi, 5.0).max(3);
+                let on_left = pt.x < border;
+                let on_right = pt.x >= rc.right - border;
+                let on_top = pt.y < border;
+                let on_bottom = pt.y >= rc.bottom - border;
+                let resize_code = match (on_top, on_bottom, on_left, on_right) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (true, _, _, true) => Some(HTTOPRIGHT),
+                    (_, true, true, _) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTTOP),
+                    (_, true, _, _) => Some(HTBOTTOM),
+                    (_, _, true, _) => Some(HTLEFT),
+                    (_, _, _, true) => Some(HTRIGHT),
+                    _ => None,
+                };
+                if let Some(code) = resize_code {
+                    return code as LRESULT;
+                }
+                if pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom {
+                    let l = if app.is_null() {
+                        MainLayout::compute_geometry(rc.right, rc.bottom, dpi, false, 308.0, true)
+                    } else {
+                        MainLayout::compute(&*app, rc.right, rc.bottom, dpi)
+                    };
+                    // 模式切换、分界线、页脚按钮、预览操作按钮均为可点击区域
+                    if point_in_rect(&pt, &l.mode_switch)
+                        || (!app.is_null()
+                            && (*app).search_mode == SearchMode::Files
+                            && point_in_rect(&pt, &file_sort_button_rect(&l, dpi)))
+                        || point_in_rect(&pt, &l.splitter)
+                        || point_in_rect(&pt, &l.settings_btn)
+                        || point_in_rect(&pt, &l.lock_btn)
+                    {
+                        return HTCLIENT as LRESULT;
+                    }
+                    if let Some(pr) = l.preview {
+                        let files_mode = !app.is_null() && (*app).search_mode == SearchMode::Files;
+                        if files_mode {
+                            if let Some((open, reveal)) = l.preview_buttons(dpi, true) {
+                                if point_in_rect(&pt, &open) || point_in_rect(&pt, &reveal) {
+                                    return HTCLIENT as LRESULT;
+                                }
+                            }
+                        } else if !app.is_null() && selected_result_index(&*app).is_some() {
+                            let pad = px(dpi, 16.0);
+                            let btn_h = px(dpi, 36.0);
+                            let bottom = pr.bottom - px(dpi, 14.0);
+                            let open = RECT {
+                                left: pr.left + pad,
+                                top: bottom - btn_h,
+                                right: pr.right - pad,
+                                bottom,
+                            };
+                            if point_in_rect(&pt, &open) {
+                                return HTCLIENT as LRESULT;
+                            }
+                        }
+                    }
+                    // 顶部细条、搜索框与内容区之间的分隔条、底栏（按钮已排除）留作拖拽区
+                    let top_band = px(dpi, 12.0);
+                    let edit_bottom = l.edit.bottom;
+                    let content_top = px(dpi, TOPBAR_H);
+                    if pt.y < top_band
+                        || (pt.y >= edit_bottom && pt.y < content_top)
+                        || pt.y >= l.footer.top
+                    {
+                        return HTCAPTION as LRESULT;
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_EXITSIZEMOVE => {
+            // 拖拽/缩放结束：锚定到窗口所在的显示器，并夹回其工作区内保证完整可见。
+            IN_MOVE_LOOP = false;
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_null() {
+                ANCHOR_MONITOR = mon as isize;
+                clamp_to_monitor(hwnd, mon);
+            }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            // 分辨率/显示器布局/任务栏变化后，按新工作区把窗口重新居中到当前显示器。
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            center_on_monitor(hwnd, mon);
+            0
+        }
+        WM_ENTERSIZEMOVE => {
+            IN_MOVE_LOOP = true;
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CANCELMODE => {
+            IN_MOVE_LOOP = false;
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = wparam as *mut std::ffi::c_void;
+            SetBkColor(hdc, COLOR_BG);
+            SetTextColor(hdc, COLOR_TEXT);
+            BRUSH_BG as LRESULT
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            let ctl = lparam as HWND;
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() && ctl == (*app).placeholder {
+                // 占位提示不画背景，只画灰色文字，透出下层编辑框背景与光标
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, COLOR_TEXT3);
+                return GetStockObject(5) as LRESULT; // NULL_BRUSH：不填充背景
+            }
+            SetBkColor(hdc, COLOR_BG);
+            SetTextColor(hdc, COLOR_HINT);
+            BRUSH_BG as LRESULT
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc.is_null() {
+                return 0;
+            }
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            let dpi = if app.is_null() { 96 } else { (*app).dpi };
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let dirty = ps.rcPaint;
+            // 只铺脏区背景（滚动时脏区仅列表矩形，不触碰预览/页脚）
+            FillRect(hdc, &dirty, BRUSH_BG as HBRUSH);
+            if app.is_null() {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            let a = &*app;
+            let l = MainLayout::compute(a, rc.right, rc.bottom, dpi);
+            if rect_overlaps(&dirty, &l.topbar) {
+                paint_topbar(hdc, a, rc.right, rc.bottom, dpi, &l);
+            }
+            if rect_overlaps(&dirty, &l.list_meta) {
+                paint_list_meta(hdc, a, dpi, &l);
+            }
+            if rect_overlaps(&dirty, &l.list) {
+                paint_results_list(hdc, a, rc.right, rc.bottom, dpi, &l);
+            }
+            if let Some(pr) = l.preview {
+                let hit = RECT {
+                    left: l.splitter.left,
+                    top: px(dpi, TOPBAR_H),
+                    right: rc.right,
+                    bottom: l.footer.top,
+                };
+                if rect_overlaps(&dirty, &hit) && pr.right > pr.left {
+                    paint_preview_panel(hdc, a, rc.right, rc.bottom, dpi, &l);
+                }
+            }
+            if rect_overlaps(&dirty, &l.footer) {
+                paint_footer(hdc, a, rc.right, rc.bottom, dpi, &l);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_SETCURSOR => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() && ((lparam >> 16) as u32 & 0xffff) == HTCLIENT as u32 {
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if panel_divider_hit(&*app, rc.right, rc.bottom, (*app).dpi, &pt) {
+                    SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE));
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            if PANEL_DRAGGING {
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !app.is_null() {
+                    let dpi = (*app).dpi;
+                    let mut rc: RECT = zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let pt = POINT {
+                        x: (lparam & 0xFFFF) as i16 as i32,
+                        y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    let margin = px(dpi, CONTENT_PAD);
+                    let new_left = pt.x + px(dpi, 8.0);
+                    let new_px = (rc.right - margin - new_left).max(px(dpi, 264.0));
+                    let logical = new_px as f32 / dpi_scale(dpi).max(0.1);
+                    (*app).panel_width = logical.clamp(264.0, 420.0);
+                    layout_window(hwnd, &*app);
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            if PANEL_DRAGGING {
+                PANEL_DRAGGING = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, ptr::null(), 1);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            if PANEL_DRAGGING {
+                PANEL_DRAGGING = false;
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            // 右侧面板分界线：开始拖动调整面板宽度；锁定/设置按钮保持可点击
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                let dpi = (*app).dpi;
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let l = MainLayout::compute(&*app, rc.right, rc.bottom, dpi);
+                // 顶栏分段模式切换
+                if point_in_rect(&pt, &l.mode_switch) {
+                    let target = if point_in_rect(&pt, &l.mode_files) {
+                        SearchMode::Files
+                    } else {
+                        SearchMode::Normal
+                    };
+                    switch_search_mode(&mut *app, target);
+                    SetFocus((*app).edit);
+                    return 0;
+                }
+                // 分界线：开始拖动调整预览卡片宽度
+                if point_in_rect(&pt, &l.splitter) {
+                    PANEL_DRAGGING = true;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                    return 0;
+                }
+                // 列表标题栏右侧的排序选择菜单（仅本地文件模式）
+                if (*app).search_mode == SearchMode::Files
+                    && point_in_rect(&pt, &file_sort_button_rect(&l, dpi))
+                {
+                    show_file_sort_menu(hwnd, &mut *app);
+                    SetFocus((*app).edit);
+                    return 0;
+                }
+                if point_in_rect(&pt, &l.settings_btn) {
+                    open_settings(hwnd);
+                    return 0;
+                }
+                if point_in_rect(&pt, &l.lock_btn) {
+                    (*app).pinned = !(*app).pinned;
+                    let mut inv = l.lock_btn;
+                    inv.left -= px(dpi, 4.0);
+                    inv.top -= px(dpi, 4.0);
+                    inv.right += px(dpi, 4.0);
+                    inv.bottom += px(dpi, 4.0);
+                    InvalidateRect(hwnd, &inv, 1);
+                    SetFocus((*app).edit);
+                    return 0;
+                }
+                // 预览卡片底部按钮：主按钮打开当前项，次按钮在资源管理器中显示文件
+                if (*app).preview_enabled {
+                    if let Some(pr) = l.preview {
+                        let files_mode = (*app).search_mode == SearchMode::Files;
+                        if let Some((open, reveal)) = l.preview_buttons(dpi, files_mode) {
+                            if point_in_rect(&pt, &open) {
+                                activate_selection(&*app);
+                                SetFocus((*app).edit);
+                                return 0;
+                            }
+                            if point_in_rect(&pt, &reveal) {
+                                reveal_in_explorer(&(*app).preview_path);
+                                SetFocus((*app).edit);
+                                return 0;
+                            }
+                        } else if !files_mode && selected_result_index(&*app).is_some() {
+                            let pad = px(dpi, 16.0);
+                            let btn_h = px(dpi, 36.0);
+                            let bottom = pr.bottom - px(dpi, 14.0);
+                            let open = RECT {
+                                left: pr.left + pad,
+                                top: bottom - btn_h,
+                                right: pr.right - pad,
+                                bottom,
+                            };
+                            if point_in_rect(&pt, &open) {
+                                activate_selection(&*app);
+                                SetFocus((*app).edit);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                if let Some(idx) = list_row_hit(&*app, &pt) {
+                    select_list_row(&mut *app, idx);
+                    SetFocus((*app).edit);
+                    if (*app).preview_enabled && (*app).search_mode == SearchMode::Files {
+                        schedule_preview((*app).hwnd);
+                    } else {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDBLCLK => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                let pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                if let Some(idx) = list_row_hit(&*app, &pt) {
+                    select_list_row(&mut *app, idx);
+                    activate_selection(&*app);
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_GETMINMAXINFO => {
+            // 最小尺寸：保证搜索框 + 至少几行结果 + 底部提示都放得下
+            let mmi = lparam as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                let dpi = if app.is_null() { 96 } else { (*app).dpi };
+                (*mmi).ptMinTrackSize.x = px(dpi, 640.0);
+                (*mmi).ptMinTrackSize.y = px(dpi, 480.0);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            let state = (wparam & 0xFFFF) as u32;
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            let pinned = !app.is_null() && (*app).pinned;
+            let just_closed_settings = SETTINGS_CLOSED_AT
+                .map(|t| t.elapsed().as_millis() < 1000)
+                .unwrap_or(false);
+            if state == WA_INACTIVE
+                && !pinned
+                && !IN_SETTINGS_CLOSE
+                && !just_closed_settings
+                && IsWindowVisible(hwnd) != 0
+                && (SETTINGS_HWND == 0 || SETTINGS_HWND == hwnd as isize)
+            {
+                let recently_shown = SHOWN_AT
+                    .map(|t| t.elapsed().as_millis() < 450)
+                    .unwrap_or(false);
+                if !recently_shown {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            } else if state != WA_INACTIVE && !app.is_null() {
+                let a = &mut *app;
+                if a.search_mode == SearchMode::Files && a.preview_enabled {
+                    schedule_preview(hwnd);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let control_id = (wparam & 0xffff) as i32;
+            let notify_code = (wparam >> 16) as u32;
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() && control_id == EDIT_ID && notify_code == EN_CHANGE {
+                refresh_list(&mut *app);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEWHEEL => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                let delta = ((wparam >> 16) as u16 as i16) as i32;
+                handle_wheel(&mut *app, delta);
+            }
+            0
+        }
+        WM_HOTKEY => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            let visible = IsWindowVisible(hwnd);
+            let pinned = !app.is_null() && (*app).pinned;
+            if visible != 0 {
+                if pinned {
+                    // 锁定常显时热键只把焦点拉回搜索框，不隐藏也不清空已输入内容
+                    activate_window(hwnd, (*app).edit);
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            } else if !app.is_null() {
+                // 每次唤出清空上次输入并刷新默认列表
+                show_launcher(hwnd, &mut *app);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam == TIMER_RELOAD {
+                let stamp = std::fs::metadata(web::reload_signal_path())
+                    .and_then(|m| m.modified())
+                    .ok();
+                if stamp.is_some() && stamp != LAST_RELOAD_STAMP {
+                    LAST_RELOAD_STAMP = stamp;
+                    let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                    if !app.is_null() {
+                        reload_from_disk(hwnd, &mut *app);
+                    }
+                }
+            } else if wparam == TIMER_FILE_RETRY {
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !app.is_null() {
+                    let a = &mut *app;
+                    if a.search_mode != SearchMode::Files || a.file_retry_left == 0 {
+                        KillTimer(hwnd, TIMER_FILE_RETRY);
+                    } else if !find_everything_window().is_null() {
+                        KillTimer(hwnd, TIMER_FILE_RETRY);
+                        a.file_retry_left = 0;
+                        a.file_autostart_attempted = false;
+                        let q = edit_query(a.edit);
+                        refresh_file_list(a, &q);
+                    } else {
+                        a.file_retry_left -= 1;
+                        if a.file_retry_left == 0 {
+                            // 超时：停止等待 Everything，按当前配置回退 Arke / 给出提示。
+                            KillTimer(hwnd, TIMER_FILE_RETRY);
+                            let q = edit_query(a.edit);
+                            if a.search_mode == SearchMode::Files && !q.trim().is_empty() {
+                                refresh_file_list(a, &q);
+                            }
+                        }
+                    }
+                }
+            } else if wparam == TIMER_PREVIEW {
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !app.is_null() {
+                    let a = &mut *app;
+                    if a.search_mode != SearchMode::Files || !a.preview_enabled {
+                        KillTimer(hwnd, TIMER_PREVIEW);
+                    } else {
+                        start_preview(hwnd, a);
+                    }
+                }
+            } else if wparam == TIMER_FILE_SEARCH {
+                KillTimer(hwnd, TIMER_FILE_SEARCH);
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !app.is_null() {
+                    let a = &mut *app;
+                    if a.search_mode == SearchMode::Files && !a.ime_composing {
+                        let q = edit_query(a.edit);
+                        if !q.trim().is_empty() {
+                            let now = std::time::Instant::now();
+                            let last = a.file_search_last_input.unwrap_or(now);
+                            let started = a.file_search_pending_since.unwrap_or(now);
+                            let since_last = now.saturating_duration_since(last).as_millis() as u64;
+                            let since_start =
+                                now.saturating_duration_since(started).as_millis() as u64;
+                            if since_last >= FILE_SEARCH_DEBOUNCE_MS as u64
+                                || since_start >= FILE_SEARCH_MAX_WAIT_MS
+                            {
+                                a.file_search_pending_since = None;
+                                dispatch_file_search(a, &q);
+                            } else {
+                                // 还在连续输入中：等到防抖窗口或最长等待窗口先到者。
+                                let wait = (FILE_SEARCH_DEBOUNCE_MS as u64)
+                                    .saturating_sub(since_last)
+                                    .min(FILE_SEARCH_MAX_WAIT_MS.saturating_sub(since_start))
+                                    .max(1);
+                                SetTimer(hwnd, TIMER_FILE_SEARCH, wait as u32, None);
+                            }
+                        }
+                    }
+                }
+            } else if wparam == TIMER_SCROLL {
+                // 滚轮已改为同步处理，保留分支仅清理旧定时器。
+                KillTimer(hwnd, TIMER_SCROLL);
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !app.is_null() {
+                    (*app).wheel_timer_active = false;
+                }
+            }
+            0
+        }
+        WM_TRAY => {
+            // Shell 文档：鼠标单击回调 WM_LBUTTONDOWN/UP，双击 WM_LBUTTONDBLCLK；
+            // Shell 5.0+ 键盘激活发送 NIN_SELECT / NIN_KEYSELECT；右键菜单支持 WM_RBUTTONUP/WM_CONTEXTMENU。
+            let event = (lparam as u32) & 0xFFFF;
+            match event {
+                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
+                    let app = APP_PTR as *mut App;
+                    if !app.is_null() {
+                        tray_left_click(hwnd, &mut *app);
+                    }
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                WM_LBUTTONDBLCLK | WM_LBUTTONDOWN => {} // 由 WM_LBUTTONUP 统一处理并去重
+                _ => {}
+            }
+            0
+        }
+        WM_APP_ICON => {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                let a = &mut *app;
+                if lparam != 0 {
+                    // 后台图标线程完成：代际不匹配直接 Drop（OwnedIcon 自动 DestroyIcon）。
+                    let res = Box::from_raw(lparam as *mut IconResult);
+                    let IconResult { gen, key, icon } = *res;
+                    if gen != a.icon_gen {
+                        drop(icon);
+                        return 0;
+                    }
+                    a.icon_store.finish_pending(gen, &key);
+                    let stored: Option<Arc<OwnedIcon>> = if icon.is_null() {
+                        a.app_icon.clone()
+                    } else {
+                        Some(Arc::new(icon))
+                    };
+                    if let Some(stored) = stored {
+                        if !stored.is_null() {
+                            a.icon_store.insert(key.clone(), stored.clone());
+                            let (start, end) = visible_icon_range(a);
+                            for idx in start..end {
+                                if a.row_icon_keys.get(idx).map(String::as_str) == Some(key.as_str())
+                                    && idx < a.icons.len()
+                                {
+                                    a.icons[idx] = Some(stored.clone());
+                                }
+                            }
+                        }
+                    }
+                    if !a.hwnd.is_null() {
+                        let r = client_list_rect(a);
+                        InvalidateRect(a.hwnd, &r, 0);
+                    }
+                } else {
+                    // 后台 favicon 拉取完成：清掉网址图标缓存，只重请求当前可见区内的网址行
+                    a.icon_store.remove_url_icons();
+                    let (start, end) = visible_icon_range(a);
+                    let mut url_keys: Vec<String> = Vec::new();
+                    for idx in start..end {
+                        let Some(key) = a.row_icon_keys.get(idx).cloned() else {
+                            continue;
+                        };
+                        if key.starts_with("url:") {
+                            if idx < a.icons.len() {
+                                a.icons[idx] = None;
+                            }
+                            if !url_keys.iter().any(|k| k == &key) {
+                                url_keys.push(key);
+                            }
+                        }
+                    }
+                    for key in url_keys {
+                        request_icon_job(a, &key);
+                    }
+                    if !a.hwnd.is_null() {
+                        let r = client_list_rect(a);
+                        InvalidateRect(a.hwnd, &r, 0);
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_SEARCH_RESULTS => {
+            // 后台线程的 Arke / Everything 搜索结果：当前输入代际直接展示；
+            // 用户继续输入的瞬间若结果仍是当前输入的前缀（最多差 3 个字符），
+            // 也先展示为中间结果，避免连续打字期间列表完全不刷新。
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() && lparam != 0 {
+                let reply = Box::from_raw(lparam as *mut SearchReply);
+                let a = &mut *app;
+                if a.search_mode == SearchMode::Files {
+                    let SearchReply {
+                        gen,
+                        query,
+                        result,
+                        legacy_msg,
+                    } = *reply;
+                    let cur = edit_query(a.edit);
+                    let cur_q = cur.trim();
+                    let reply_q = query.trim();
+                    let exact = a.file_gen == gen;
+                    let char_diff = cur_q.chars().count().saturating_sub(reply_q.chars().count());
+                    let is_prefix = !exact
+                        && reply_q.chars().count() >= 2
+                        && char_diff <= 3
+                        && cur_q.starts_with(reply_q);
+                    if exact || is_prefix {
+                        let Some(result) = result else {
+                            return 0;
+                        };
+                        match result {
+                            Ok(items) => {
+                                if exact && legacy_msg != 0 && a.file_expected == legacy_msg {
+                                    a.file_expected = 0;
+                                }
+                                let empty = items.is_empty();
+                                populate_file_results(
+                                    a,
+                                    reply_q,
+                                    items,
+                                    if empty { Some("未找到匹配的文件") } else { None },
+                                );
+                            }
+                            Err(msg) => {
+                                if !exact {
+                                    return 0;
+                                }
+                                // 旧版 Everything 超时错误：若真实回复已经先到（file_expected 已清），忽略该错误。
+                                if legacy_msg != 0 && a.file_expected == 0 {
+                                    return 0;
+                                }
+                                if legacy_msg != 0 && a.file_expected == legacy_msg {
+                                    a.file_expected = 0;
+                                }
+                                populate_results(a, Vec::new(), Some(&msg));
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_PREVIEW => {
+            handle_preview_result(lparam);
+            0
+        }
+        WM_DESTROY => {
+            UnregisterHotKey(hwnd, HOTKEY_ID);
+            KillTimer(hwnd, TIMER_FILE_RETRY);
+            KillTimer(hwnd, TIMER_PREVIEW);
+            KillTimer(hwnd, TIMER_FILE_SEARCH);
+            KillTimer(hwnd, TIMER_SCROLL);
+            SEARCH_LATEST_GEN.fetch_add(1, Ordering::SeqCst);
+            PREVIEW_LATEST_SEQ.fetch_add(1, Ordering::SeqCst);
+            if SETTINGS_HWND != 0 {
+                DestroyWindow(SETTINGS_HWND as HWND);
+            }
+            if HOTKEY_HOOK != 0 {
+                UnhookWindowsHookEx(HOTKEY_HOOK as HHOOK);
+                HOTKEY_HOOK = 0;
+            }
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+            if !app.is_null() {
+                let a = &mut *app;
+                a.wheel_timer_active = false;
+                tray_remove(hwnd, a);
+                let old_preview = std::mem::replace(&mut a.preview_content, PreviewContent::None);
+                drop(old_preview);
+                a.app_icon = None;
+                a.icons.clear();
+                a.icon_store.clear();
+            }
+            APP_PTR = 0;
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 注册 Win+Alt+Space 全局热键并进入阻塞消息循环。
+pub fn run(app: App, modifiers: &[String], key: &str) -> Result<(), String> {
+    let _com = unsafe { ComApartment::init_sta() };
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 必须在创建任何窗口/类之前调用，系统弹出菜单才会按深色模式渲染
+        init_dark_mode();
+    }
+
+    let class_name = wide("QuickLaunch");
+    let hcursor = unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) };
+
+    // 深色底类背景刷：由 OwnedBrush 持有，注销窗口类后自动释放
+    let class_bg = unsafe { OwnedBrush::from_raw(CreateSolidBrush(COLOR_BG) as isize) };
+    let wc: WNDCLASSEXW = unsafe { zeroed() };
+    let mut wc = Box::new(wc);
+    wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+    wc.style = CS_DBLCLKS_STYLE;
+    wc.lpfnWndProc = Some(wnd_proc);
+    wc.hCursor = hcursor;
+    wc.hbrBackground = class_bg.raw() as HBRUSH;
+    wc.lpszClassName = class_name.as_ptr();
+
+    let atom = unsafe { RegisterClassExW(&*wc) };
+    if atom == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!("RegisterClassExW 失败（Win32 错误 {err}）"));
+    }
+
+    // 常见方案：鼠标所在显示器工作区水平居中、纵向偏上（顶部约 30% 偏移处），尺寸按系统 DPI 缩放
+    let (x, y, w, h) = unsafe {
+        let dpi = GetDpiForSystem();
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let w = px(dpi, 960.0);
+        let h = px(dpi, 660.0);
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut wa: RECT = zeroed();
+        if mon.is_null() || GetMonitorInfoW(mon, &mut mi) == 0 {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut wa as *mut RECT as *mut std::ffi::c_void,
+                0,
+            );
+        } else {
+            wa = mi.rcWork;
+        }
+        let (x, y) = launch_default_pos(&wa, w, h);
+        (x, y, w, h)
+    };
+
+    let app_raw = Box::into_raw(Box::new(app));
+    unsafe {
+        // 应用图标：优先内嵌 ico（托盘用），按系统托盘实际尺寸取对应条目（避免 256px 被系统缩小发糊）
+        let desired_icon = GetSystemMetrics(SM_CXSMICON).max(16);
+        let mut ic = load_icon_from_ico_sized(APP_ICON_BYTES, desired_icon);
+        if ic == 0 {
+            let shared = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+            ic = if shared.is_null() {
+                0
+            } else {
+                // LoadIconW 返回共享图标，不能交给 DestroyIcon；CopyIcon 一份转为自有句柄。
+                CopyIcon(shared) as isize
+            };
+        }
+        (*app_raw).app_icon = if ic != 0 {
+            Some(Arc::new(OwnedIcon::from_raw(ic)))
+        } else {
+            None
+        };
+        (*app_raw).hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            x,
+            y,
+            w,
+            h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            app_raw as *mut std::ffi::c_void,
+        );
+        if (*app_raw).hwnd.is_null() {
+            let err = GetLastError();
+            drop(Box::from_raw(app_raw));
+            let _ = UnregisterClassW(class_name.as_ptr(), ptr::null_mut());
+            return Err(format!("CreateWindowExW 失败（Win32 错误 {err}）"));
+        }
+        // Win11 圆角窗口（老系统调用失败不影响使用）
+        let pref: i32 = DWMWCP_ROUND;
+        DwmSetWindowAttribute(
+            (*app_raw).hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        // 深色模式仅此一种：请求 DWM 把窗口边框也按深色绘制（DWMWA_USE_IMMERSIVE_DARK_MODE = 20）
+        let dark_mode: i32 = 1;
+        DwmSetWindowAttribute(
+            (*app_raw).hwnd,
+            20,
+            &dark_mode as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        apply_glass((*app_raw).hwnd);
+    }
+
+    let hwnd = unsafe { (*app_raw).hwnd };
+    unsafe {
+        // WM_CREATE 里已按 GetDpiForWindow 得到窗口实际所在显示器的 DPI；
+        // 初始外框尺寸是按系统 DPI 算的，若窗口开在缩放不同的副屏上需要按实际 DPI 纠正尺寸，
+        // 再按目标显示器工作区重新居中（避免「窗口在 150% 副屏但尺寸仍按 100%」的错位）。
+        let dpi = (*app_raw).dpi;
+        let want_w = px(dpi, 960.0);
+        let want_h = px(dpi, 660.0);
+        if w != want_w || h != want_h {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                want_w,
+                want_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            layout_window(hwnd, &*app_raw);
+        }
+        let mon = target_monitor(hwnd);
+        center_on_monitor(hwnd, mon);
+
+        // 默认后台启动 Arke（官方 --background 参数，不弹窗口）；关闭开关时不启动。
+        if (*app_raw).auto_start_arke {
+            if let Some(exe) = find_arke_exe(&(*app_raw).arke_path) {
+                let _ = start_arke_background(&exe);
+            }
+        }
+        // Explorer 重启广播消息（任务栏重建时重挂托盘图标）
+        TASKBAR_CREATED_MSG = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+    }
+    // 优先走系统热键；被占用（如 Win+Alt+Space 被 PowerToys 命令面板注册）时退回低层键盘钩子。
+    if let Err(hotkey_err) = register_hotkey(hwnd, modifiers, key) {
+        install_keyboard_hook(modifiers, key)
+            .map_err(|hook_err| format!("{hotkey_err}；低层键盘钩子后备失败：{hook_err}"))?;
+    }
+
+    let mut msg: MSG = unsafe { zeroed() };
+    loop {
+        let got = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+        if got <= 0 {
+            break;
+        }
+        // 必须先 TranslateMessage：它把 WM_KEYDOWN 翻译成 WM_CHAR，编辑框才能收到字符。
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // 窗口与子控件已销毁：注销窗口类、释放 App（主题字体/画刷/图标/预览）和类背景刷。
+    unsafe {
+        let _ = UnregisterClassW(class_name.as_ptr(), ptr::null_mut());
+        drop(Box::from_raw(app_raw));
+    }
+    drop(class_bg);
+    Ok(())
+}
+
+/// 低层键盘钩子过程：在系统分发前截获配置的热键组合（支持 Win/Alt 任一组合），
+/// 命中后向主窗口投递 `WM_HOTKEY` 并吞掉按键（避免同时触发占用同一组合的其它程序）。
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if kb.vkCode == HOOK_VK {
+            let down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
+            let up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
+            if down {
+                let held = |vk: u16| -> bool { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+                let win_ok = HOOK_MODS & MOD_WIN == 0 || held(VK_LWIN) || held(VK_RWIN);
+                let alt_ok = HOOK_MODS & MOD_ALT == 0 || held(VK_LMENU) || held(VK_RMENU);
+                if HOTKEY_HELD {
+                    return 1; // 按住连发的重复 keydown 一并吞掉，不重复切换
+                }
+                if win_ok && alt_ok {
+                    HOTKEY_HELD = true;
+                    let app = APP_PTR as *mut App;
+                    if !app.is_null() {
+                        PostMessageW((*app).hwnd, WM_HOTKEY, HOTKEY_ID as usize, 0);
+                    }
+                    return 1;
+                }
+            } else if up && HOTKEY_HELD {
+                HOTKEY_HELD = false;
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(HOTKEY_HOOK as HHOOK, code, wparam, lparam)
+}
+
+/// 安装 WH_KEYBOARD_LL 后备钩子（须在带消息循环的线程调用）。
+pub fn install_keyboard_hook(modifiers: &[String], key: &str) -> Result<(), String> {
+    let vk = parse_vk(key);
+    if vk == 0 {
+        return Err(format!("无法解析主键: {key}"));
+    }
+    unsafe {
+        HOOK_MODS = parse_modifiers(modifiers);
+        HOOK_VK = vk;
+        HOTKEY_HELD = false;
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), ptr::null_mut(), 0);
+        if hook.is_null() {
+            return Err(format!(
+                "SetWindowsHookExW 失败（Win32 错误 {}）",
+                GetLastError()
+            ));
+        }
+        HOTKEY_HOOK = hook as usize as isize;
+    }
+    Ok(())
+}
+
+/// 注册全局热键到目标窗口。
+pub fn register_hotkey(hwnd: HWND, modifiers: &[String], key: &str) -> Result<(), String> {
+    let mods = parse_modifiers(modifiers);
+    let vk = parse_vk(key);
+    let ok = unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods, vk) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "RegisterHotKey 失败（Win32 错误 {err}）：热键 {}+{} 可能已被系统或其他程序占用；\
+             可修改软件目录内 config.toml 中 [hotkey] 配置后重试",
+            modifiers.join("+"),
+            key
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_row_height_switches_with_show_details() {
+        assert_eq!(list_row_height(96, false), 38);
+        assert_eq!(list_row_height(96, true), 58);
+        assert_eq!(list_row_height(144, false), 57);
+        assert_eq!(list_row_height(144, true), 87);
+    }
+
+    #[test]
+    fn explorer_reveal_passes_select_flag_and_path_separately() {
+        let path = r"C:\Temp\ql e2e\a b.png";
+        let cmd = explorer_reveal_command(path);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["/select,".to_string(), path.to_string()]);
+    }
+
+    #[test]
+    fn entry_detail_line_includes_target_tags_and_note() {
+        let fact = Fact {
+            id: ItemId::new("url", "https://example.com"),
+            kind: EntryKind::Url,
+            name: "示例".to_string(),
+            target: "https://example.com".to_string(),
+            source: "url".to_string(),
+            keywords: Vec::new(),
+        };
+        let empty = Annotation::default();
+        assert_eq!(entry_detail_line(&fact, &empty), "https://example.com");
+
+        let ann = Annotation {
+            tags: vec!["工作".to_string(), "文档".to_string()],
+            note: Some("  常用入口  ".to_string()),
+            ..Annotation::default()
+        };
+        let line = entry_detail_line(&fact, &ann);
+        assert_eq!(line, "https://example.com  ·  标签：工作, 文档  ·  备注：常用入口");
+
+        let blank_note = Annotation {
+            tags: vec![],
+            note: Some("   ".to_string()),
+            ..Annotation::default()
+        };
+        assert_eq!(entry_detail_line(&fact, &blank_note), "https://example.com");
+    }
+
+    #[test]
+    fn everything_window_class_matches_14_and_15a() {
+        assert!(is_everything_window_class("EVERYTHING_TASKBAR_NOTIFICATION"));
+        assert!(is_everything_window_class(
+            "EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)"
+        ));
+        assert!(!is_everything_window_class("EVERYTHING_TASKBAR_NOTIFICATIONX"));
+        assert!(!is_everything_window_class("ArkeWindow"));
+    }
+
+    #[test]
+    fn arke_search_reply_parses_hits_and_errors() {
+        let ok = br#"{"v":1,"hits":[{"path":"C:\\docs\\report.pdf","is_dir":false,"size":123},{"path":"C:\\docs\\reports","is_dir":true,"size":null}]}"#;
+        let items = parse_arke_search_reply(ok, 30).expect("arke hits");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].item.fact.name, "report.pdf");
+        assert_eq!(items[0].item.fact.target, "C:\\docs\\report.pdf");
+        assert_eq!(items[0].item.fact.source, "Arke");
+        assert_eq!(parse_arke_search_reply(ok, 1).unwrap().len(), 1);
+
+        let unavailable = br#"{"v":1,"error":{"code":"unavailable","message":"no index"}}"#;
+        let err = parse_arke_search_reply(unavailable, 30).unwrap_err();
+        assert!(err.contains("Arke 搜索不可用"));
+        let bad = br#"{"v":1,"error":{"code":"bad_request","message":"empty query"}}"#;
+        assert!(parse_arke_search_reply(bad, 30).unwrap_err().contains("Arke 搜索失败"));
+        assert!(parse_arke_search_reply(b"not json", 30).is_err());
+        assert!(parse_arke_search_reply(b"", 30).is_err());
+    }
+
+    /// 默认弹出位置：水平居中，纵向比旧版（1/5）更靠下约 100px，且始终完整落在工作区内。
+    #[test]
+    fn default_launch_pos_is_centered_and_lower() {
+        // 本机主屏工作区：(72,0)-(2560,1440)，默认窗口 660×430
+        let wa = RECT { left: 72, top: 0, right: 2560, bottom: 1440 };
+        let (x, y) = launch_default_pos(&wa, 660, 430);
+        assert_eq!(x, 72 + (2488 - 660) / 2);
+        assert_eq!(y, (1440 - 430) * 3 / 10); // 303，旧版为 202
+        assert!(y > 202 && y + 430 <= 1440);
+
+        // 窗口比工作区大 / 工作区带偏移时也不能越界
+        let small = RECT { left: -2560, top: 100, right: 0, bottom: 900 };
+        let (x2, y2) = launch_default_pos(&small, 3000, 1200);
+        assert_eq!((x2, y2), (-2560, 100));
+        let (x3, y3) = launch_default_pos(&small, 660, 430);
+        assert!(x3 >= -2560 && x3 + 660 <= 0);
+        assert!(y3 >= 100 && y3 + 430 <= 900);
+    }
+
+    /// 锁定按钮矩形必须完整落在底部提示栏内且随 DPI 缩放，点击中心能命中。
+    #[test]
+    fn lock_button_rect_stays_in_footer() {
+        for dpi in [96u32, 120, 144, 192] {
+            let w = px(dpi, 620.0);
+            let h = px(dpi, 480.0);
+            let r = lock_button_rect(w, h, dpi);
+            let footer_top = h - px(dpi, FOOTER_H);
+            assert!(
+                r.left > 0 && r.right < w,
+                "dpi={dpi} 横向越界: ({},{})",
+                r.left,
+                r.right
+            );
+            assert!(
+                r.top >= footer_top && r.bottom <= h,
+                "dpi={dpi} 纵向不在底栏: ({},{}) h={h}",
+                r.top,
+                r.bottom
+            );
+            assert!(r.right - r.left > 0 && r.bottom - r.top > 0);
+            let center = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            assert!(point_in_rect(&center, &r));
+            assert!(!point_in_rect(&POINT { x: 0, y: 0 }, &r));
+        }
+    }
+
+    /// Everything QUERYW 请求：5 个 DWORD 头（packed）+ UTF-16 搜索串 + NUL。
+    #[test]
+    fn everything_query_layout_is_packed() {
+        let q = build_everything_query(0x1234, 0x5101, 30, "中文ab");
+        assert_eq!(q.len(), 20 + ("中文ab".encode_utf16().count() + 1) * 2);
+        assert_eq!(read_u32_le(&q, 0), Some(0x1234));
+        assert_eq!(read_u32_le(&q, 4), Some(0x5101));
+        assert_eq!(read_u32_le(&q, 8), Some(0));
+        assert_eq!(read_u32_le(&q, 12), Some(0));
+        assert_eq!(read_u32_le(&q, 16), Some(30));
+        assert_eq!(read_wide_null(&q, 20), "中文ab");
+    }
+
+    /// Everything LISTW 回复解析：相对偏移字符串、文件夹标记、路径拼接与边界保护。
+    #[test]
+    fn everything_list_parsing_joins_paths_and_respects_bounds() {
+        let mut bytes = Vec::new();
+        // 头：totfolders=1, totfiles=1, totitems=2, numfolders=1, numfiles=1, numitems=2, offset=0
+        for v in [1u32, 1, 2, 1, 1, 2, 0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let items_start = bytes.len();
+        bytes.extend_from_slice(&[0u8; 24]); // 两个 12 字节 item 占位
+        let mut push_wide = |b: &mut Vec<u8>, s: &str| -> u32 {
+            let off = b.len() as u32;
+            for u in s.encode_utf16() {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b.extend_from_slice(&0u16.to_le_bytes());
+            off
+        };
+        let name1 = push_wide(&mut bytes, "Docs");
+        let path1 = push_wide(&mut bytes, "C:\\Temp\\");
+        let name2 = push_wide(&mut bytes, "a.txt");
+        let path2 = push_wide(&mut bytes, "D:\\Work");
+        // 回填 item 1（文件夹）
+        let i1 = items_start;
+        bytes[i1..i1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[i1 + 4..i1 + 8].copy_from_slice(&name1.to_le_bytes());
+        bytes[i1 + 8..i1 + 12].copy_from_slice(&path1.to_le_bytes());
+        // 回填 item 2（文件）
+        let i2 = items_start + 12;
+        bytes[i2..i2 + 4].copy_from_slice(&0u32.to_le_bytes());
+        bytes[i2 + 4..i2 + 8].copy_from_slice(&name2.to_le_bytes());
+        bytes[i2 + 8..i2 + 12].copy_from_slice(&path2.to_le_bytes());
+
+        let r = parse_everything_list(&bytes, 30);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].item.fact.name, "Docs");
+        assert_eq!(r[0].item.fact.target, "C:\\Temp\\Docs");
+        assert_eq!(r[0].item.fact.kind, EntryKind::File);
+        assert_eq!(r[1].item.fact.name, "a.txt");
+        assert_eq!(r[1].item.fact.target, "D:\\Work\\a.txt");
+
+        // max_results 截断 + 截断/损坏的包不 panic
+        assert_eq!(parse_everything_list(&bytes, 1).len(), 1);
+        assert!(parse_everything_list(&bytes[..27], 30).is_empty());
+        assert!(parse_everything_list(&bytes[..items_start + 4], 30).is_empty());
+        assert!(parse_everything_list(&bytes[..items_start + 16], 30).len() <= 1);
+    }
+
+    /// 验证图标链路（托盘内嵌 ico / .url 默认图标 / 程序图标）在当前 Windows 上确实能拿到 HICON。
+    #[test]
+    fn icon_pipeline_returns_valid_handles() {
+        unsafe {
+            let app_icon = load_icon_from_ico(APP_ICON_BYTES);
+            assert!(app_icon != 0, "内嵌 app.ico 应能解析出 HICON");
+            DestroyIcon(app_icon as HICON);
+
+            let url_icon = default_url_icon();
+            assert!(url_icon != 0, ".url 默认图标应能加载");
+            DestroyIcon(url_icon as HICON);
+
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let exe = format!("{root}\\System32\\cmd.exe");
+            let file_icon = shell_icon_for(&exe);
+            assert!(file_icon != 0, "可执行文件图标应能加载");
+            DestroyIcon(file_icon as HICON);
+        }
+    }
+
+    #[test]
+    fn icon_store_evicts_lru_at_capacity() {
+        let mut store = IconStore::new();
+        for i in 0..(ICON_CACHE_CAPACITY + 8) {
+            let key = format!("k{i}");
+            store.insert(key, Arc::new(unsafe { OwnedIcon::from_raw(0) }));
+        }
+        assert_eq!(store.len(), ICON_CACHE_CAPACITY);
+        assert!(store.get("k0").is_none(), "最旧的图标应被淘汰");
+        assert!(
+            store.get(&format!("k{}", ICON_CACHE_CAPACITY + 7)).is_some(),
+            "最新图标应保留"
+        );
+    }
+}
+

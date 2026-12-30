@@ -1,0 +1,31 @@
+# quicklaunch
+
+> 文档索引与机器可读入口：内容契约、类型化关系、证据与新鲜度。
+> 生成文件，勿手改。
+
+## Core
+
+- [README](./README.md)
+- [文档索引](./docs/index.md)
+- [使用说明](./docs/usage.md)
+
+## By type
+
+### how-to
+
+- [构建、测试与发布](./docs/release.md) — QuickLaunch 的本地构建、测试、本地门禁和 Windows 发布部署步骤。
+- [QuickLaunch 使用指南](./docs/usage.md) — 热键、应用与网址模式、本地文件双后端、排序、详情预览和设置窗口的使用说明。
+
+### reference
+
+- [QuickLaunch 文档索引](./docs/index.md) — QuickLaunch 人工导航：使用、MCP、架构、发布验收与踩坑记录。
+- [MCP 与本地管理网页](./docs/mcp.md) — QuickLaunch 的 stdio MCP 工具清单、配置、本地管理网页与安全边界。
+
+### explanation
+
+- [QuickLaunch 架构说明](./docs/architecture.md) — QuickLaunch 的模块分层、检索与持久化数据流、Win32 隔离和约束边界。
+
+## Pitfalls
+
+- [在文件夹中显示：/select, 必须与路径分开传参](./docs/pitfalls/explorer-reveal-select-arg.md) — Rust Command 把 /select,"path" 作为单个参数传给 explorer 时会被二次转义，导致打开桌面或文档目录。
+- [列表点选：更新选中状态后必须重绘列表区域](./docs/pitfalls/list-click-redraw.md) — 鼠标点击结果行后选中框停在旧位置，是因为 select_list_row 未让列表区域失效重绘。

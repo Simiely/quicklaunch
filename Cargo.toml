@@ -1,0 +1,45 @@
+[package]
+name = "quicklaunch"
+version = "0.2.5"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Simiely/quicklaunch"
+authors = ["Simiely"]
+description = "Low-footprint Windows quick launcher: local file search, app/URL launch, MCP integration, and portable data."
+
+# 依赖保持最小：核心逻辑零 Windows 依赖；Win32 仅在 platform 模块、cfg(windows) 下引入。
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Threading",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_Registry",
+] }
+
+[profile.release]
+# 常驻托盘程序：优先体积与启动速度，而非极限单帧吞吐。
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
