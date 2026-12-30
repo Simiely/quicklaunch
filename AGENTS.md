@@ -1,6 +1,6 @@
 # AGENTS.md · quicklaunch 项目规则
 
-> 📌 **文档基线**：2026-12-30（`initial`）—— 从 knowledge-base 单项目规范与 monorepo profile 初始化
+> 📌 **文档基线**：2026-12-30（`a20259a`）—— 从 knowledge-base 单项目规范与 monorepo profile 初始化
 > **更新文档/代码后，请更新此行**（日期 + 新 commit hash），并在 CHANGELOG 追加版本
 
 本仓库是 QuickLaunch（Windows 快速启动器）。回答相关问题前先读这份，再读 [docs/index.md](docs/index.md)。
