@@ -6536,7 +6536,7 @@ fn st_url_editor_rect(sw: i32, dpi: u32) -> RECT {
         px(dpi, 470.0),
         px(dpi, 92.0),
         st_content_right(sw, dpi),
-        px(dpi, 432.0),
+        px(dpi, 506.0),
     )
 }
 fn st_url_list_rect(sw: i32, dpi: u32) -> RECT {
@@ -6643,7 +6643,7 @@ fn st_update_check_rect(dpi: u32) -> RECT {
     st_logical_rect(754.0, 132.0, 104.0, 36.0, dpi)
 }
 fn st_update_manual_rect(dpi: u32) -> RECT {
-    st_logical_rect(630.0, 388.0, 100.0, 36.0, dpi)
+    st_logical_rect(634.0, 132.0, 108.0, 36.0, dpi)
 }
 fn st_update_primary_rect(dpi: u32) -> RECT {
     st_logical_rect(738.0, 388.0, 120.0, 36.0, dpi)
@@ -7099,10 +7099,19 @@ unsafe fn settings_sync_controls(hwnd: HWND, st: &SettingsState) {
     place(st.e_key, st_key_edit_rect(dpi), basic);
     place(st.e_max, st_max_edit_rect(dpi), basic);
     place(st.e_glass_tint, st_glass_tint_edit_rect(dpi), basic);
-    place(st.l_folders, st_folder_list_rect(sw, dpi), basic);
+    // 空列表隐藏原生 LISTBOX，改由页面绘制居中空态提示，避免大片无内容暗块。
+    place(
+        st.l_folders,
+        st_folder_list_rect(sw, dpi),
+        basic && !st.extra_folders.is_empty(),
+    );
 
     let urls = page == 1;
-    place(st.l_urls, st_url_list_rect(sw, dpi), urls);
+    place(
+        st.l_urls,
+        st_url_list_rect(sw, dpi),
+        urls && !st.url_entries.is_empty(),
+    );
     place(st.e_url_name, st_url_edit_rect(sw, dpi, 0, true), urls);
     place(st.e_url_url, st_url_edit_rect(sw, dpi, 1, true), urls);
     place(st.e_url_tags, st_url_edit_rect(sw, dpi, 2, true), urls);
@@ -7476,6 +7485,7 @@ unsafe fn settings_add_folder(hwnd: HWND, st: &mut SettingsState) {
     }
     st.extra_folders.push(path.clone());
     lb_add(st.l_folders, &path);
+    settings_sync_controls(hwnd, st);
     settings_mark_dirty(hwnd, st);
     InvalidateRect(hwnd, ptr::null(), 0);
 }
@@ -7486,6 +7496,7 @@ unsafe fn settings_remove_folder(hwnd: HWND, st: &mut SettingsState) {
         let i = idx as usize;
         st.extra_folders.remove(i);
         SendMessageW(st.l_folders, LB_DELETESTRING, i, 0);
+        settings_sync_controls(hwnd, st);
         settings_mark_dirty(hwnd, st);
         InvalidateRect(hwnd, ptr::null(), 0);
     } else {
@@ -7510,6 +7521,7 @@ unsafe fn settings_url_button(hwnd: HWND, st: &mut SettingsState, which: usize) 
             lb_add(st.l_urls, &url_row_text(&st.url_entries[idx]));
             SendMessageW(st.l_urls, LB_SETCURSEL, idx, 0);
             settings_url_fill(st, Some(idx));
+            settings_sync_controls(hwnd, st);
             st.status = "已新增一条网址草稿，填好后点「应用修改」".to_string();
             st.status_err = false;
             settings_mark_dirty(hwnd, st);
@@ -7557,6 +7569,7 @@ unsafe fn settings_url_button(hwnd: HWND, st: &mut SettingsState, which: usize) 
                     SendMessageW(st.l_urls, LB_SETCURSEL, next, 0);
                     settings_url_fill(st, Some(next));
                 }
+                settings_sync_controls(hwnd, st);
                 st.status = "已从草稿删除，点底部「保存设置」后生效".to_string();
                 st.status_err = false;
                 settings_mark_dirty(hwnd, st);
@@ -7907,7 +7920,7 @@ unsafe fn st_draw_glass_card(
     } else {
         "默认纯深色；性能与内存开销最低"
     };
-    let mut dr = st_logical_rect(x + 14.0, y + 35.0, 210.0, 38.0, dpi);
+    let mut dr = st_logical_rect(x + 14.0, y + 35.0, 250.0, 38.0, dpi);
     st_text(
         hdc,
         FONT_HINT,
@@ -7916,21 +7929,6 @@ unsafe fn st_draw_glass_card(
         &mut dr,
         DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
     );
-    let swatch = st_logical_rect(x + 305.0 - 14.0 - 48.0, y + 86.0 - 12.0 - 34.0, 48.0, 34.0, dpi);
-    ui_stroke_round(
-        hdc,
-        swatch,
-        px(dpi, 8.0),
-        if legacy { BRUSH_ACCENT_DIM } else { BRUSH_BG },
-        PEN_CARD_BORDER,
-    );
-    if legacy {
-        let saved = SaveDC(hdc);
-        IntersectClipRect(hdc, swatch.left + 2, swatch.top + 2, swatch.right - 2, swatch.bottom - 2);
-        st_fill_circle(hdc, st_rc(swatch.left + px(dpi, 3.0), swatch.top + px(dpi, 5.0), swatch.left + px(dpi, 27.0), swatch.top + px(dpi, 29.0)), BRUSH_ACCENT);
-        st_fill_circle(hdc, st_rc(swatch.right - px(dpi, 26.0), swatch.bottom - px(dpi, 25.0), swatch.right - px(dpi, 2.0), swatch.bottom - px(dpi, 1.0)), BRUSH_SEG_ACTIVE);
-        RestoreDC(hdc, saved);
-    }
 }
 
 unsafe fn st_draw_backend_card(
@@ -8200,16 +8198,20 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
     // 底栏
     let footer_y = sh as f32 / dpi_scale(dpi) - ST_FOOTER_H;
     st_draw_hline(hdc, dpi, ST_SIDEBAR_W, sw as f32 / dpi_scale(dpi), footer_y);
-    let (foot_text, foot_color, default_status) = if st.status.is_empty() {
+    let on_update_page = st.page == 4;
+    let (foot_text, foot_color) = if st.status.is_empty() {
         (
-            "修改后点击「保存设置」立即生效，无需重启",
+            if on_update_page {
+                "启动时不联网；检查、下载与安装均由你手动触发"
+            } else {
+                "修改后点击「保存设置」立即生效，无需重启"
+            },
             COLOR_TEXT3,
-            true,
         )
     } else if st.status_err {
-        (st.status.as_str(), COLOR_ERR, false)
+        (st.status.as_str(), COLOR_ERR)
     } else {
-        (st.status.as_str(), COLOR_OK, false)
+        (st.status.as_str(), COLOR_OK)
     };
     let mut fd = st_logical_rect(tx, footer_y + 22.0, 10.0, 22.0, dpi);
     st_text(
@@ -8222,9 +8224,12 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
     );
     let save = st_save_rect(sw, sh, dpi);
     let cancel = st_cancel_rect(sw, sh, dpi);
-    let status_right = cancel.left as f32 / dpi_scale(dpi) - 12.0;
+    let status_right = if on_update_page {
+        sw as f32 / dpi_scale(dpi) - ST_CONTENT_PAD
+    } else {
+        cancel.left as f32 / dpi_scale(dpi) - 12.0
+    };
     let mut fsr = st_logical_rect(tx + 12.0, footer_y + 22.0, (status_right - tx - 12.0).max(80.0), 22.0, dpi);
-    let _ = default_status;
     st_text(
         hdc,
         FONT_HINT,
@@ -8233,8 +8238,11 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
         &mut fsr,
         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    st_btn(hdc, dpi, cancel, "取消", 2);
-    st_btn(hdc, dpi, save, "保存设置", 1);
+    // 「关于与更新」页没有可保存的设置项，只保留底栏状态提示，避免出现无意义的保存/取消按钮。
+    if !on_update_page {
+        st_btn(hdc, dpi, cancel, "取消", 2);
+        st_btn(hdc, dpi, save, "保存设置", 1);
+    }
 
     // 滚动条
     if let Some(max) = {
@@ -8332,6 +8340,17 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
     st_btn(hdc, dpi, st_folder_add_rect(dpi), "添加目录", 0);
     let fl = st_folder_list_rect(sw, dpi);
     ui_stroke_round(hdc, fl, px(dpi, 10.0), BRUSH_BTN, PEN_CARD_BORDER);
+    if st.extra_folders.is_empty() {
+        let mut hr = fl;
+        st_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            "暂无附加目录，点击「添加目录」选择文件夹",
+            &mut hr,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+    }
 
     st_section_label(hdc, dpi, "窗口与显示", 224.0, 504.0);
     st_draw_card(hdc, dpi, st_logical_rect(224.0, 524.0, swl - 224.0 - ST_CONTENT_PAD, 252.0, dpi));
@@ -8383,6 +8402,26 @@ unsafe fn st_draw_page_urls(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
     st_draw_hline(hdc, dpi, 230.0, 448.0, 136.0);
     let ul = st_url_list_rect(sw, dpi);
     ui_stroke_round(hdc, st_expand(ul, dpi, 2.0, 2.0), px(dpi, 10.0), BRUSH_BTN, PEN_CARD_BORDER);
+    if st.url_entries.is_empty() {
+        let mut hr = st_logical_rect(240.0, 286.0, 198.0, 24.0, dpi);
+        st_text(
+            hdc,
+            FONT_LIST,
+            COLOR_TEXT2,
+            "暂无书签",
+            &mut hr,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+        let mut sr = st_logical_rect(238.0, 316.0, 202.0, 40.0, dpi);
+        st_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            "点击右上角「新增」\n添加常用网址",
+            &mut sr,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+        );
+    }
 
     let mut eh = st_logical_rect(486.0, 104.0, 160.0, 22.0, dpi);
     st_text(
@@ -8428,6 +8467,15 @@ unsafe fn st_draw_page_urls(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
     st_btn(hdc, dpi, st_url_btn_rect(dpi, 2), "删除书签", 3);
     st_btn(hdc, dpi, st_url_btn_rect(dpi, 3), "刷新图标", 0);
     st_btn(hdc, dpi, st_url_btn_rect(dpi, 1), "应用修改", 0);
+    let mut tip = st_logical_rect(486.0, 456.0, 370.0, 40.0, dpi);
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        "改好后先点「应用修改」保存到草稿，\n再点击底部「保存设置」生效。",
+        &mut tip,
+        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
+    );
 
     let fn_card = st_logical_rect(224.0, 514.0, sw as f32 / dpi_scale(dpi) - 224.0 - ST_CONTENT_PAD, 60.0, dpi);
     ui_stroke_round(hdc, fn_card, px(dpi, 12.0), BRUSH_CARD, PEN_CARD_BORDER);
@@ -8694,9 +8742,10 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
         _ => ("检查更新", 0),
     };
     st_btn(hdc, dpi, st_update_check_rect(dpi), check_label, check_kind);
+    let manual_kind = if matches!(st.update, UpdUi::Installing { .. }) { 4 } else { 0 };
+    st_btn(hdc, dpi, st_update_manual_rect(dpi), "手动下载", manual_kind);
 
     st_section_label(hdc, dpi, "更新状态", 224.0, 232.0);
-    st_draw_card(hdc, dpi, st_logical_rect(224.0, 252.0, card_w, 188.0, dpi));
     let (
         status_title,
         title_color,
@@ -8704,7 +8753,7 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
         meta,
         progress,
         primary,
-        show_manual,
+        _show_manual,
     ): (String, u32, String, String, Option<u64>, Option<&'static str>, bool) =
         match &st.update {
             UpdUi::Idle => (
@@ -8822,6 +8871,10 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
             ),
         };
 
+    // 无主操作按钮时收起状态卡片高度，避免卡片底部留下大块空白。
+    let status_card_h = if primary.is_some() { 188.0 } else { 132.0 };
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 252.0, card_w, status_card_h, dpi));
+
     let mut st_title = st_logical_rect(240.0, 268.0, 600.0, 24.0, dpi);
     st_text(
         hdc,
@@ -8859,16 +8912,14 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
             ui_fill_round(hdc, fill, px(dpi, 3.0), BRUSH_ACCENT);
         }
     }
-    if show_manual {
-        st_btn(hdc, dpi, st_update_manual_rect(dpi), "手动下载", 0);
-    }
     if let Some(label) = primary {
         st_btn(hdc, dpi, st_update_primary_rect(dpi), label, 1);
     }
 
-    st_section_label(hdc, dpi, "说明", 224.0, 448.0);
-    st_draw_card(hdc, dpi, st_logical_rect(224.0, 468.0, card_w, 76.0, dpi));
-    let mut info = st_logical_rect(240.0, 480.0, 616.0, 52.0, dpi);
+    let notes_y = 252.0 + status_card_h + 20.0;
+    st_section_label(hdc, dpi, "说明", 224.0, notes_y);
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, notes_y + 20.0, card_w, 76.0, dpi));
+    let mut info = st_logical_rect(240.0, notes_y + 32.0, 616.0, 52.0, dpi);
     st_text(
         hdc,
         FONT_HINT,
@@ -9188,14 +9239,16 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                     return 0;
                 }
             }
-            // 底栏 取消 / 保存
-            if hit(&st_cancel_rect(sw, sh, dpi)) {
-                settings_close_window(hwnd);
-                return 0;
-            }
-            if hit(&st_save_rect(sw, sh, dpi)) {
-                settings_save(hwnd, &mut *st);
-                return 0;
+            // 底栏 取消 / 保存（「关于与更新」页隐藏底栏按钮，不响应点击）
+            if (*st).page != 4 {
+                if hit(&st_cancel_rect(sw, sh, dpi)) {
+                    settings_close_window(hwnd);
+                    return 0;
+                }
+                if hit(&st_save_rect(sw, sh, dpi)) {
+                    settings_save(hwnd, &mut *st);
+                    return 0;
+                }
             }
             let (vt, vb) = st_content_viewport(sh, dpi);
             if x < px(dpi, ST_SIDEBAR_W) || y < vt || y >= vb {
