@@ -42,6 +42,8 @@ pub fn run(
         arke_path: search.arke_path.clone(),
         auto_start_arke: search.auto_start_arke,
         auto_start_everything: search.auto_start_everything,
+        include_network_drives: search.include_network_drives,
+        excluded_paths: search.excluded_paths.clone(),
         show_details,
         show_preview,
         glass,
@@ -68,6 +70,9 @@ pub fn run(
         tray_added: false,
         prev_empty: false,
         ime_composing: false,
+        caret_blink_on: true,
+        caret_timer_active: false,
+        caret_last_activity: None,
         pinned: false,
         search_mode: win::SearchMode::Normal,
         file_expected: 0,
@@ -84,6 +89,7 @@ pub fn run(
         preview_title: String::new(),
         preview_meta: String::new(),
         preview_content: win::PreviewContent::None,
+        copy_feedback_until: None,
     };
     win::run(app, modifiers, key)
 }

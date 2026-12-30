@@ -146,6 +146,10 @@ pub struct SearchConfig {
     /// 本地文件结果排序方式；默认相关度。
     #[serde(default)]
     pub file_sort: FileSort,
+    /// 是否在本地搜索结果中保留网络驱动器 / UNC 共享路径；默认关闭（不加载网络驱动器结果）。
+    pub include_network_drives: bool,
+    /// 本地文件搜索结果黑名单：右键排除的完整路径，默认不显示。
+    pub excluded_paths: Vec<String>,
 }
 
 impl Default for SearchConfig {
@@ -158,6 +162,8 @@ impl Default for SearchConfig {
             auto_start_arke: true,
             auto_start_everything: false,
             file_sort: FileSort::Relevance,
+            include_network_drives: false,
+            excluded_paths: Vec::new(),
         }
     }
 }
@@ -183,11 +189,54 @@ pub enum GlassMode {
     LegacyAcrylic,
 }
 
-/// 窗口外观设置：只保留模糊效果开关，不再提供透明度调节。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+/// 旧版亚克力默认叠色：深灰蓝 + 约 90% 不透明度（#RRGGBBAA）。
+pub const DEFAULT_GLASS_TINT: &str = "#14171CE6";
+
+/// 解析磨砂主题色：支持 `#RRGGBB`（不透明）与 `#RRGGBBAA`，返回 AABBGGRR。
+pub fn parse_glass_tint(raw: &str) -> Option<u32> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as u32;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as u32;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as u32;
+    let a = if hex.len() == 8 {
+        u8::from_str_radix(&hex[6..8], 16).ok()? as u32
+    } else {
+        0xFF
+    };
+    Some((a << 24) | (b << 16) | (g << 8) | r)
+}
+
+/// 窗口外观设置：模糊效果开关 + 可自定义的磨砂主题色（含透明度）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     pub glass: GlassMode,
+    /// `#RRGGBBAA`；默认深灰蓝 + 约 90% 不透明度，减轻亮色壁纸上的文字灰边。
+    pub glass_tint: String,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            glass: GlassMode::None,
+            glass_tint: DEFAULT_GLASS_TINT.to_string(),
+        }
+    }
+}
+
+impl AppearanceConfig {
+    /// 传给旧版亚克力 AccentPolicy 的 AABBGGRR；非法值回退默认主题色。
+    pub fn glass_tint_argb(&self) -> u32 {
+        parse_glass_tint(&self.glass_tint)
+            .or_else(|| parse_glass_tint(DEFAULT_GLASS_TINT))
+            .unwrap_or(0xE61C_1714)
+    }
 }
 
 /// 界面显示选项。
@@ -326,6 +375,29 @@ max_results = 30
         assert!(cfg.search.everything_path.is_empty());
         assert!(cfg.search.arke_path.is_empty());
         assert_eq!(cfg.search.file_sort, FileSort::Relevance);
+        assert!(!cfg.search.include_network_drives);
+        assert!(cfg.search.excluded_paths.is_empty());
+    }
+
+    #[test]
+    fn excluded_paths_roundtrip_through_toml() {
+        let mut cfg = Config::default();
+        cfg.search.excluded_paths.push(r"C:\Temp\secret.png".to_string());
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(text.contains("excluded_paths"));
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert_eq!(back.search.excluded_paths, vec![r"C:\Temp\secret.png".to_string()]);
+    }
+
+    #[test]
+    fn include_network_drives_roundtrips_through_toml() {
+        let mut cfg = Config::default();
+        assert!(!cfg.search.include_network_drives);
+        cfg.search.include_network_drives = true;
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(text.contains("include_network_drives = true"));
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert!(back.search.include_network_drives);
     }
 
     #[test]
@@ -375,6 +447,7 @@ enabled = true
 "#;
         let cfg: Config = toml::from_str(old).expect("old config with appearance should parse");
         assert_eq!(cfg.appearance.glass, GlassMode::LegacyAcrylic);
+        assert_eq!(cfg.appearance.glass_tint, DEFAULT_GLASS_TINT);
         assert!(cfg.ui.show_details);
         let text = toml::to_string_pretty(&cfg).expect("serialize");
         assert!(text.contains("[appearance]"));
@@ -389,6 +462,27 @@ enabled = true
         let text = toml::to_string_pretty(&cfg_plain).expect("serialize");
         let back: Config = toml::from_str(&text).expect("parse");
         assert_eq!(back.appearance.glass, GlassMode::LegacyAcrylic);
+    }
+
+    #[test]
+    fn glass_tint_parses_and_roundtrips() {
+        assert_eq!(parse_glass_tint("#14171CE6"), Some(0xE61C_1714));
+        assert_eq!(parse_glass_tint("14171c"), Some(0xFF1C_1714));
+        assert_eq!(parse_glass_tint("#FFFFFF"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_glass_tint("#FFFFFF80"), Some(0x80FF_FFFF));
+        assert_eq!(parse_glass_tint("#12345"), None);
+        assert_eq!(parse_glass_tint("#GGGGGG"), None);
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.appearance.glass_tint, DEFAULT_GLASS_TINT);
+        assert_eq!(cfg.appearance.glass_tint_argb(), 0xE61C_1714);
+        cfg.appearance.glass = GlassMode::LegacyAcrylic;
+        cfg.appearance.glass_tint = "#202124CC".to_string();
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(text.contains("glass_tint = \"#202124CC\""));
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert_eq!(back.appearance.glass_tint, "#202124CC");
+        assert_eq!(back.appearance.glass_tint_argb(), 0xCC24_2120);
     }
 
     #[test]

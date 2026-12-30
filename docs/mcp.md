@@ -19,7 +19,7 @@ related: []
 
 ## stdio MCP 服务
 
-- 启动方式：`quicklaunch mcp`，与启动器本体共用同一个 `catalog.json`，不监听网络端口。
+- 启动方式：`quicklaunch mcp`，与启动器本体共用同一个 `state.json` 统一状态仓库，不监听网络端口。
 - 传输：标准 MCP stdio，每条消息一行 JSON；兼容 LSP 风格 `Content-Length` 帧头；无 `id` 的通知不回包。
 - 客户端配置模板见仓库根目录 [mcp-config.json](../mcp-config.json)。Windows 下把 `command` 改成 `quicklaunch.exe` 的绝对路径，`args` 保留 `["mcp"]`。
 - 关闭「设置 → Agent 与网页 → 启用 Agent 接入（MCP）」并保存后，`quicklaunch mcp` 对所有请求返回 `-32001` 拒绝；重新开启即恢复，无需重启。

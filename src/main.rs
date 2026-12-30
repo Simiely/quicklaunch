@@ -5,37 +5,29 @@
 
 // Release 且 Windows 时不弹出控制台窗口（窗口由热键唤出）；错误改走 MessageBox 呈现。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 
 mod config;
 mod core;
 mod mcp;
 mod platform;
 mod provider;
-mod storage;
+mod repository;
 mod ui;
 mod web;
 
-use config::{data_dir, Config};
 use core::provider::collect_all;
-use core::{Annotation, Catalog, ItemId, SourceProvider};
-use provider::{ArkeProvider, EverythingProvider, ShortcutProvider, UrlEntry, UrlProvider};
-use storage::CatalogStore;
+use core::SourceProvider;
+#[cfg(not(windows))]
+use core::Catalog;
+use provider::ShortcutProvider;
+use repository::Repository;
+use std::path::PathBuf;
 
 #[cfg(not(windows))]
 use ui::{Render, TextList};
 #[cfg(not(windows))]
 use std::io::{self, BufRead};
-use std::path::PathBuf;
-
-fn load_urls(path: &PathBuf) -> Vec<UrlEntry> {
-    if !path.exists() {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<UrlEntry>>(&text).unwrap_or_default()
-}
 
 /// 把错误显示给用户：Windows GUI 子系统下没有控制台，走 MessageBox；其余写 stderr。
 fn report_error(message: &str) {
@@ -94,75 +86,37 @@ fn run_main() -> Result<(), String> {
         }
     }
 
-    let dir = data_dir();
+    let dir = config::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
 
-    let cfg_path = dir.join("config.toml");
-    let cfg = if cfg_path.exists() {
-        Config::load(&cfg_path)
-            .map_err(|e| format!("{e}（配置文件：{}）", cfg_path.display()))?
-    } else {
-        let cfg = Config::default();
-        cfg.save(&cfg_path)
-            .map_err(|e| format!("初始化配置文件失败（{}）：{e}", cfg_path.display()))?;
-        cfg
-    };
-
-    let store = CatalogStore::new(dir.join("catalog.json"));
-    let mut catalog: Catalog = store.load()?;
-
+    let repo = Repository::new(dir);
+    // 首次启动自动从 config.toml / urls.json / catalog.json 导入到 state.json；
+    // 文件损坏会明确报错并保留原文件，不空数据覆盖。
+    let initial = repo.load()?;
+    let cfg = &initial.config;
     let roots: Vec<PathBuf> = cfg.scan.extra_folders.iter().map(PathBuf::from).collect();
-    let url_entries = load_urls(&dir.join(&cfg.scan.url_file));
 
-    let shortcuts = ShortcutProvider {
-        roots,
-        start_menu: cfg.scan.start_menu,
-        desktop: cfg.scan.desktop,
-    };
-    let urls = UrlProvider {
-        entries: url_entries.clone(),
-    };
-    let everything = EverythingProvider;
-    let arke = ArkeProvider;
+    // 所有状态修改统一走 Repository 事务：扫描结果整体对账，urls 作为网址唯一来源，
+    // 写入成功后统一发 reload 通知。
+    repo.update(|state| {
+        let shortcuts = ShortcutProvider {
+            roots: roots.clone(),
+            start_menu: state.config.scan.start_menu,
+            desktop: state.config.scan.desktop,
+        };
+        let facts = collect_all(&[Box::new(shortcuts) as Box<dyn SourceProvider>]);
+        state.reconcile_shortcuts(facts);
+        state.reconcile_urls();
+        Ok(())
+    })?;
 
-    let providers: Vec<Box<dyn SourceProvider>> = vec![
-        Box::new(shortcuts),
-        Box::new(urls),
-        Box::new(everything),
-        Box::new(arke),
-    ];
-
-    let facts = collect_all(&providers);
-    catalog.upsert_facts(facts);
-
-    // 网址条目注解（标签 / 备注）写入 Catalog 注解层；事实本身不被改写。
-    // 仅在新条目（注解仍为默认值）时用 urls.json 初始化，避免每次启动覆盖
-    // 用户 / MCP 写入的显示名、分组、收藏、隐藏、排序等注解。
-    for entry in &url_entries {
-        let id = ItemId::new("url", &entry.url);
-        let untouched = catalog
-            .annotation(&id)
-            .map(|a| *a == Annotation::default())
-            .unwrap_or(false);
-        if untouched {
-            catalog.set_annotation(
-                &id,
-                Annotation {
-                    display_name: None,
-                    tags: entry.tags.clone(),
-                    note: entry.note.clone(),
-                    ..Default::default()
-                },
-            );
-        }
-    }
-
-    store.save(&catalog)?;
+    let state = repo.load()?;
+    let cfg = state.config;
 
     #[cfg(windows)]
     {
         return platform::run(
-            catalog,
+            state.catalog,
             &cfg.search,
             &cfg.hotkey.modifiers,
             &cfg.hotkey.key,
@@ -174,6 +128,7 @@ fn run_main() -> Result<(), String> {
 
     #[cfg(not(windows))]
     {
+        let catalog: Catalog = state.catalog;
         let list = TextList;
         println!("条目数: {}", catalog.len());
         println!("输入关键词回车检索（Ctrl+C 退出）：");

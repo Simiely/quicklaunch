@@ -1,54 +1,20 @@
 //! 标准 MCP（stdio）本地服务：AI 查询 / 修改设置与网址，维护 Catalog 卡片。
 //!
-//! 边界：不启动程序；参数写入 config.toml / urls.json，注解写入 catalog.json。
+//! 边界：不启动程序；所有状态写入统一经 Repository 事务落到 state.json。
 //! 传输为 JSON-RPC over stdio（换行分隔 JSON，兼容 Content-Length 帧）；不监听网络端口。
 
 use crate::config::{
-    data_dir, AgentConfig, Config, FileBackend, FileSort, GlassMode, HotkeyConfig, ScanConfig,
-    SearchConfig, MAX_RESULTS_LIMIT,
+    data_dir, parse_glass_tint, Config, FileBackend, FileSort, GlassMode, MAX_RESULTS_LIMIT,
 };
 use crate::core::preview::render_card_html;
 use crate::core::{Annotation, Catalog, Change, EntryKind, Fact, Item, ItemId};
 use crate::provider::UrlEntry;
-use crate::storage::CatalogStore;
-use crate::web;
+use crate::repository::{AppState, Repository};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 
-fn store() -> CatalogStore {
-    CatalogStore::new(data_dir().join("catalog.json"))
-}
-
-fn config_path() -> PathBuf {
-    data_dir().join("config.toml")
-}
-
-fn load_config() -> Config {
-    Config::load(&config_path()).unwrap_or_else(|_| Config::default())
-}
-
-fn urls_path(cfg: &Config) -> PathBuf {
-    data_dir().join(&cfg.scan.url_file)
-}
-
-fn load_urls(cfg: &Config) -> Vec<UrlEntry> {
-    std::fs::read_to_string(urls_path(cfg))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<UrlEntry>>(&t).ok())
-        .unwrap_or_default()
-}
-
-fn save_urls(cfg: &Config, list: &[UrlEntry]) -> Result<(), String> {
-    let path = urls_path(cfg);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    let text = serde_json::to_string_pretty(list).map_err(|e| format!("序列化网址失败: {e}"))?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换网址文件失败: {e}"))?;
-    Ok(())
+fn repo() -> Repository {
+    Repository::from_data_dir()
 }
 
 fn url_value(e: &UrlEntry) -> Value {
@@ -71,13 +37,16 @@ fn config_value(cfg: &Config) -> Value {
             "arke_path": cfg.search.arke_path,
             "auto_start_arke": cfg.search.auto_start_arke,
             "auto_start_everything": cfg.search.auto_start_everything,
-            "file_sort": cfg.search.file_sort.as_str()
+            "file_sort": cfg.search.file_sort.as_str(),
+            "include_network_drives": cfg.search.include_network_drives,
+            "excluded_paths": cfg.search.excluded_paths
         },
         "appearance": {
             "glass": match cfg.appearance.glass {
                 GlassMode::None => "none",
                 GlassMode::LegacyAcrylic => "legacy_acrylic",
-            }
+            },
+            "glass_tint": cfg.appearance.glass_tint
         },
         "ui": {
             "show_details": cfg.ui.show_details,
@@ -345,6 +314,8 @@ fn tools_list() -> Value {
                         "auto_start_arke": {"type": "boolean", "description": "启动器启动时是否用 arke.exe --background 在后台启动 Arke（默认开启）"},
                         "auto_start_everything": {"type": "boolean", "description": "Everything 未运行时后台自动启动"},
                         "file_sort": {"type": "string", "enum": ["relevance", "name", "modified", "created", "size"], "description": "本地文件排序：相关度（默认）/名称/修改日期/创建日期/大小"},
+                        "include_network_drives": {"type": "boolean", "description": "是否在本地搜索结果中包含网络驱动器/UNC 共享路径（默认 false，不加载）"},
+                        "excluded_paths": {"type": "array", "items": {"type": "string"}, "description": "本地文件搜索黑名单：完整路径列表，匹配结果不再显示；传空数组可清空"},
                         "glass": {"type": "string", "enum": ["none", "legacy_acrylic"], "description": "窗口模糊效果：none 为默认纯深色，legacy_acrylic 为旧版亚克力模糊"},
                         "show_details": {"type": "boolean", "description": "结果列表是否显示详情第二行（路径/网址 + 标签/备注）"},
                         "show_preview": {"type": "boolean", "description": "是否在右侧显示详情/预览面板（应用与网址详情、本地文件预览；快捷键 Ctrl+D 可临时切换）"}
@@ -521,12 +492,135 @@ fn tools_list() -> Value {
     })
 }
 
-fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
-    let store = store();
-    let mut catalog = store.load()?;
+fn apply_settings_update(state: &mut AppState, args: &Value) -> Result<(), String> {
+    let cfg = &mut state.config;
+    if let Some(arr) = args.get("hotkey_modifiers") {
+        let arr = arr.as_array().ok_or("hotkey_modifiers 必须是字符串数组")?;
+        let mut mods: Vec<String> = Vec::new();
+        for v in arr {
+            let raw = v.as_str().ok_or("hotkey_modifiers 必须是字符串数组")?;
+            let norm = match raw.to_lowercase().as_str() {
+                "win" | "windows" | "super" => "Win",
+                "alt" => "Alt",
+                "ctrl" | "control" => "Ctrl",
+                "shift" => "Shift",
+                other => return Err(format!("不支持的修饰键: {other}（可选 Win/Alt/Ctrl/Shift）")),
+            };
+            if !mods.iter().any(|m| m == norm) {
+                mods.push(norm.to_string());
+            }
+        }
+        if mods.is_empty() {
+            return Err("全局热键至少需要一个修饰键".to_string());
+        }
+        cfg.hotkey.modifiers = mods;
+    }
+    if let Some(key) = arg_string(args, "hotkey_key") {
+        let key = key.trim().to_string();
+        let valid = key.eq_ignore_ascii_case("space")
+            || (key.chars().count() == 1 && key.chars().next().unwrap().is_ascii_alphanumeric());
+        if !valid {
+            return Err("hotkey_key 仅支持 Space 或单个字母/数字（如 K、1）".to_string());
+        }
+        cfg.hotkey.key = if key.eq_ignore_ascii_case("space") {
+            "Space".to_string()
+        } else {
+            key.to_uppercase()
+        };
+    }
+    if let Some(v) = args.get("max_results") {
+        let n = v.as_i64().ok_or("max_results 必须是整数")?;
+        if !(1..=MAX_RESULTS_LIMIT as i64).contains(&n) {
+            return Err(format!("max_results 需在 1–{MAX_RESULTS_LIMIT} 之间"));
+        }
+        cfg.search.max_results = n as usize;
+    }
+    if let Some(v) = args.get("auto_start_arke").and_then(|v| v.as_bool()) {
+        cfg.search.auto_start_arke = v;
+    }
+    if let Some(v) = args.get("auto_start_everything").and_then(|v| v.as_bool()) {
+        cfg.search.auto_start_everything = v;
+    }
+    if let Some(v) = args.get("include_network_drives").and_then(|v| v.as_bool()) {
+        cfg.search.include_network_drives = v;
+    }
+    if let Some(arr) = args.get("excluded_paths").and_then(|v| v.as_array()) {
+        cfg.search.excluded_paths = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(v) = args.get("glass") {
+        let s = v.as_str().ok_or("glass 必须是 none 或 legacy_acrylic")?;
+        cfg.appearance.glass = match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => GlassMode::None,
+            "legacy_acrylic" | "legacyacrylic" | "acrylic" | "blur" => GlassMode::LegacyAcrylic,
+            _ => return Err("glass 必须是 none 或 legacy_acrylic".to_string()),
+        };
+    }
+    if let Some(v) = args.get("glass_tint") {
+        let s = v.as_str().ok_or("glass_tint 必须是 #RRGGBB 或 #RRGGBBAA")?;
+        if parse_glass_tint(s).is_none() {
+            return Err("glass_tint 必须是 #RRGGBB 或 #RRGGBBAA（如 #14171CE6）".to_string());
+        }
+        cfg.appearance.glass_tint = s.trim().to_string();
+    }
+    if let Some(v) = args.get("show_details").and_then(|v| v.as_bool()) {
+        cfg.ui.show_details = v;
+    }
+    if let Some(v) = args.get("show_preview").and_then(|v| v.as_bool()) {
+        cfg.ui.show_preview = v;
+    }
+    if let Some(v) = args.get("file_backend") {
+        let s = v.as_str().ok_or("file_backend 必须是 auto/everything/arke")?;
+        cfg.search.file_backend =
+            FileBackend::parse(s).ok_or("file_backend 必须是 auto/everything/arke")?;
+    }
+    if let Some(v) = args.get("file_sort") {
+        let s = v.as_str().ok_or("file_sort 必须是 relevance/name/modified/created/size")?;
+        cfg.search.file_sort = FileSort::parse(s)
+            .ok_or("file_sort 必须是 relevance/name/modified/created/size")?;
+    }
+    if let Some(v) = args.get("everything_path").and_then(|v| v.as_str()) {
+        cfg.search.everything_path = v.trim().to_string();
+    }
+    if let Some(v) = args.get("arke_path").and_then(|v| v.as_str()) {
+        cfg.search.arke_path = v.trim().to_string();
+    }
+    if let Some(v) = args.get("start_menu").and_then(|v| v.as_bool()) {
+        cfg.scan.start_menu = v;
+    }
+    if let Some(v) = args.get("desktop").and_then(|v| v.as_bool()) {
+        cfg.scan.desktop = v;
+    }
+    if let Some(arr) = args.get("extra_folders") {
+        let arr = arr.as_array().ok_or("extra_folders 必须是字符串数组")?;
+        let mut folders = Vec::new();
+        for v in arr {
+            let s = v.as_str().ok_or("extra_folders 必须是字符串数组")?;
+            let s = s.trim();
+            if !s.is_empty() && !folders.iter().any(|x| x == s) {
+                folders.push(s.to_string());
+            }
+        }
+        cfg.scan.extra_folders = folders;
+    }
+    // 校验主键（配置可能来自旧文件）
+    if !(cfg.hotkey.key.eq_ignore_ascii_case("space")
+        || (cfg.hotkey.key.chars().count() == 1
+            && cfg.hotkey.key.chars().next().unwrap().is_ascii_alphanumeric()))
+    {
+        return Err("hotkey_key 无效".to_string());
+    }
+    Ok(())
+}
 
+fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "list_items" => {
+            let state = repo().load()?;
             let source = arg_string(args, "source");
             let tag = arg_string(args, "tag");
             let group = arg_string(args, "group");
@@ -534,7 +628,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .get("include_hidden")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let items: Vec<Value> = catalog
+            let items: Vec<Value> = state
+                .catalog
                 .list_filtered(source.as_deref(), tag.as_deref(), group.as_deref(), include_hidden)
                 .iter()
                 .map(|i| item_value(i))
@@ -542,9 +637,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({ "items": items }))
         }
         "search_items" => {
+            let state = repo().load()?;
             let query = arg_string(args, "query").unwrap_or_default();
             let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(30) as usize;
-            let items: Vec<Value> = catalog
+            let items: Vec<Value> = state
+                .catalog
                 .search(&query)
                 .into_iter()
                 .take(limit)
@@ -553,15 +650,29 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({ "items": items }))
         }
         "get_item" => {
+            let state = repo().load()?;
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let item = catalog.items.iter().find(|i| i.fact.id.0 == id).ok_or("条目不存在")?;
+            let item = state
+                .catalog
+                .items
+                .iter()
+                .find(|i| i.fact.id.0 == id)
+                .ok_or("条目不存在")?;
             Ok(item_value(item))
         }
-        "list_tags" => Ok(json!({ "tags": catalog.all_tags() })),
-        "list_groups" => Ok(json!({ "groups": catalog.all_groups() })),
+        "list_tags" => {
+            let state = repo().load()?;
+            Ok(json!({ "tags": state.catalog.all_tags() }))
+        }
+        "list_groups" => {
+            let state = repo().load()?;
+            Ok(json!({ "groups": state.catalog.all_groups() }))
+        }
         "preview_item" => {
+            let state = repo().load()?;
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let item = catalog
+            let item = state
+                .catalog
                 .items
                 .iter()
                 .find(|i| i.fact.id.0 == id)
@@ -570,160 +681,29 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({ "path": path }))
         }
         "get_settings" => {
-            let cfg = load_config();
-            let urls: Vec<Value> = load_urls(&cfg).iter().map(url_value).collect();
-            Ok(json!({ "settings": config_value(&cfg), "urls": urls }))
+            let state = repo().load()?;
+            let urls: Vec<Value> = state.urls.iter().map(url_value).collect();
+            Ok(json!({ "settings": config_value(&state.config), "urls": urls }))
         }
-        "update_settings" => {
-            let mut cfg = load_config();
-            if let Some(arr) = args.get("hotkey_modifiers") {
-                let arr = arr.as_array().ok_or("hotkey_modifiers 必须是字符串数组")?;
-                let mut mods: Vec<String> = Vec::new();
-                for v in arr {
-                    let raw = v.as_str().ok_or("hotkey_modifiers 必须是字符串数组")?;
-                    let norm = match raw.to_lowercase().as_str() {
-                        "win" | "windows" | "super" => "Win",
-                        "alt" => "Alt",
-                        "ctrl" | "control" => "Ctrl",
-                        "shift" => "Shift",
-                        other => return Err(format!("不支持的修饰键: {other}（可选 Win/Alt/Ctrl/Shift）")),
-                    };
-                    if !mods.iter().any(|m| m == norm) {
-                        mods.push(norm.to_string());
-                    }
-                }
-                if mods.is_empty() {
-                    return Err("全局热键至少需要一个修饰键".to_string());
-                }
-                cfg.hotkey.modifiers = mods;
-            }
-            if let Some(key) = arg_string(args, "hotkey_key") {
-                let key = key.trim().to_string();
-                let valid = key.eq_ignore_ascii_case("space")
-                    || (key.chars().count() == 1 && key.chars().next().unwrap().is_ascii_alphanumeric());
-                if !valid {
-                    return Err("hotkey_key 仅支持 Space 或单个字母/数字（如 K、1）".to_string());
-                }
-                cfg.hotkey.key = if key.eq_ignore_ascii_case("space") {
-                    "Space".to_string()
-                } else {
-                    key.to_uppercase()
-                };
-            }
-            if let Some(v) = args.get("max_results") {
-                let n = v.as_i64().ok_or("max_results 必须是整数")?;
-                if !(1..=MAX_RESULTS_LIMIT as i64).contains(&n) {
-                    return Err(format!("max_results 需在 1–{MAX_RESULTS_LIMIT} 之间"));
-                }
-                cfg.search.max_results = n as usize;
-            }
-            if let Some(v) = args.get("auto_start_arke").and_then(|v| v.as_bool()) {
-                cfg.search.auto_start_arke = v;
-            }
-            if let Some(v) = args.get("auto_start_everything").and_then(|v| v.as_bool()) {
-                cfg.search.auto_start_everything = v;
-            }
-            if let Some(v) = args.get("glass") {
-                let s = v.as_str().ok_or("glass 必须是 none 或 legacy_acrylic")?;
-                cfg.appearance.glass = match s.trim().to_ascii_lowercase().as_str() {
-                    "none" | "" => GlassMode::None,
-                    "legacy_acrylic" | "legacyacrylic" | "acrylic" | "blur" => GlassMode::LegacyAcrylic,
-                    _ => return Err("glass 必须是 none 或 legacy_acrylic".to_string()),
-                };
-            }
-            if let Some(v) = args.get("show_details").and_then(|v| v.as_bool()) {
-                cfg.ui.show_details = v;
-            }
-            if let Some(v) = args.get("show_preview").and_then(|v| v.as_bool()) {
-                cfg.ui.show_preview = v;
-            }
-            if let Some(v) = args.get("file_backend") {
-                let s = v.as_str().ok_or("file_backend 必须是 auto/everything/arke")?;
-                cfg.search.file_backend =
-                    FileBackend::parse(s).ok_or("file_backend 必须是 auto/everything/arke")?;
-            }
-            if let Some(v) = args.get("file_sort") {
-                let s = v.as_str().ok_or("file_sort 必须是 relevance/name/modified/created/size")?;
-                cfg.search.file_sort = FileSort::parse(s)
-                    .ok_or("file_sort 必须是 relevance/name/modified/created/size")?;
-            }
-            if let Some(v) = args.get("everything_path").and_then(|v| v.as_str()) {
-                cfg.search.everything_path = v.trim().to_string();
-            }
-            if let Some(v) = args.get("arke_path").and_then(|v| v.as_str()) {
-                cfg.search.arke_path = v.trim().to_string();
-            }
-            if let Some(v) = args.get("start_menu").and_then(|v| v.as_bool()) {
-                cfg.scan.start_menu = v;
-            }
-            if let Some(v) = args.get("desktop").and_then(|v| v.as_bool()) {
-                cfg.scan.desktop = v;
-            }
-            if let Some(arr) = args.get("extra_folders") {
-                let arr = arr.as_array().ok_or("extra_folders 必须是字符串数组")?;
-                let mut folders = Vec::new();
-                for v in arr {
-                    let s = v.as_str().ok_or("extra_folders 必须是字符串数组")?;
-                    let s = s.trim();
-                    if !s.is_empty() && !folders.iter().any(|x| x == s) {
-                        folders.push(s.to_string());
-                    }
-                }
-                cfg.scan.extra_folders = folders;
-            }
-            // 校验主键（配置可能来自旧文件）
-            if !(cfg.hotkey.key.eq_ignore_ascii_case("space")
-                || (cfg.hotkey.key.chars().count() == 1
-                    && cfg.hotkey.key.chars().next().unwrap().is_ascii_alphanumeric()))
-            {
-                return Err("hotkey_key 无效".to_string());
-            }
-            let cfg = Config {
-                hotkey: HotkeyConfig {
-                    modifiers: cfg.hotkey.modifiers,
-                    key: cfg.hotkey.key,
-                },
-                scan: ScanConfig {
-                    start_menu: cfg.scan.start_menu,
-                    desktop: cfg.scan.desktop,
-                    extra_folders: cfg.scan.extra_folders,
-                    url_file: cfg.scan.url_file,
-                },
-                search: SearchConfig {
-                    max_results: cfg.search.max_results,
-                    file_backend: cfg.search.file_backend,
-                    everything_path: cfg.search.everything_path,
-                    arke_path: cfg.search.arke_path,
-                    auto_start_arke: cfg.search.auto_start_arke,
-                    auto_start_everything: cfg.search.auto_start_everything,
-                    file_sort: cfg.search.file_sort,
-                },
-                appearance: cfg.appearance,
-                ui: cfg.ui,
-                agent: AgentConfig {
-                    enabled: cfg.agent.enabled,
-                },
-            };
-            cfg.save(&config_path())?;
-            web::signal_reload();
-            Ok(json!({ "settings": config_value(&cfg), "reload_notified": true }))
-        }
+        "update_settings" => repo().update(|state| {
+            apply_settings_update(state, args)?;
+            state.reconcile_urls();
+            Ok(json!({ "settings": config_value(&state.config), "reload_notified": true }))
+        }),
         "list_urls" => {
-            let cfg = load_config();
-            let urls: Vec<Value> = load_urls(&cfg).iter().map(url_value).collect();
+            let state = repo().load()?;
+            let urls: Vec<Value> = state.urls.iter().map(url_value).collect();
             Ok(json!({ "urls": urls }))
         }
-        "add_url" => {
-            let cfg = load_config();
+        "add_url" => repo().update(|state| {
             let url = arg_string(args, "url").ok_or("缺少 url")?.trim().to_string();
             if url.is_empty() {
                 return Err("url 不能为空".to_string());
             }
-            let mut list = load_urls(&cfg);
             let name = arg_string(args, "name").unwrap_or_default();
             let tags = arg_tags_flex(args).unwrap_or_default();
             let note = arg_string(args, "note");
-            if let Some(e) = list.iter_mut().find(|e| e.url == url) {
+            if let Some(e) = state.urls.iter_mut().find(|e| e.url == url) {
                 if !name.trim().is_empty() {
                     e.name = name;
                 }
@@ -734,26 +714,34 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     e.note = note;
                 }
             } else {
-                list.push(UrlEntry {
+                state.urls.push(UrlEntry {
                     name: if name.trim().is_empty() { url.clone() } else { name },
                     url: url.clone(),
                     tags,
                     note,
                 });
             }
-            save_urls(&cfg, &list)?;
-            web::signal_reload();
-            Ok(json!({ "saved": true, "count": list.len(), "reload_notified": true }))
-        }
-        "update_url" => {
-            let cfg = load_config();
+            state.reconcile_urls();
+            Ok(json!({
+                "saved": true,
+                "count": state.urls.len(),
+                "reload_notified": true
+            }))
+        }),
+        "update_url" => repo().update(|state| {
             let url = arg_string(args, "url").ok_or("缺少 url")?;
-            let mut list = load_urls(&cfg);
-            let idx = list
+            let idx = state
+                .urls
                 .iter()
                 .position(|e| e.url == url)
                 .ok_or("网址书签不存在")?;
-            let mut e = list[idx].clone();
+            let old_url = state.urls[idx].url.clone();
+            let old_ann = state
+                .catalog
+                .annotation(&ItemId::new("url", &old_url))
+                .cloned()
+                .unwrap_or_default();
+            let mut e = state.urls[idx].clone();
             if let Some(name) = arg_string(args, "name") {
                 e.name = name;
             }
@@ -762,7 +750,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 if new_url.is_empty() {
                     return Err("new_url 不能为空".to_string());
                 }
-                if new_url != e.url && list.iter().any(|x| x.url == new_url) {
+                if new_url != e.url && state.urls.iter().any(|x| x.url == new_url) {
                     return Err("目标网址已存在".to_string());
                 }
                 e.url = new_url;
@@ -773,35 +761,49 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             if args.get("note").is_some() {
                 e.note = arg_string(args, "note");
             }
-            list[idx] = e.clone();
-            save_urls(&cfg, &list)?;
-            web::signal_reload();
-            Ok(json!({ "updated": true, "entry": url_value(&e), "reload_notified": true }))
-        }
-        "delete_url" => {
-            let cfg = load_config();
+            let new_url = e.url.clone();
+            let entry = e.clone();
+            state.urls[idx] = e;
+            state.reconcile_urls();
+            if new_url != old_url {
+                let new_id = ItemId::new("url", &new_url);
+                if let Some(item) = state.catalog.items.iter_mut().find(|i| i.fact.id == new_id) {
+                    item.annotation.group = old_ann.group;
+                    item.annotation.pinned = old_ann.pinned;
+                    item.annotation.hidden = old_ann.hidden;
+                    item.annotation.sort_order = old_ann.sort_order;
+                }
+            }
+            Ok(json!({
+                "updated": true,
+                "entry": url_value(&entry),
+                "reload_notified": true
+            }))
+        }),
+        "delete_url" => repo().update(|state| {
             let url = arg_string(args, "url").ok_or("缺少 url")?;
-            let mut list = load_urls(&cfg);
-            let before = list.len();
-            list.retain(|e| e.url != url);
-            if list.len() == before {
+            let before = state.urls.len();
+            state.urls.retain(|e| e.url != url);
+            if state.urls.len() == before {
                 return Err("网址书签不存在".to_string());
             }
-            save_urls(&cfg, &list)?;
-            web::signal_reload();
-            Ok(json!({ "deleted": true, "count": list.len(), "reload_notified": true }))
-        }
-        "create_item" => {
+            state.reconcile_urls();
+            Ok(json!({
+                "deleted": true,
+                "count": state.urls.len(),
+                "reload_notified": true
+            }))
+        }),
+        "create_item" => repo().update(|state| {
             let (fact, annotation) = build_item(args)?;
             let id = fact.id.0.clone();
-            catalog.add_item(fact, annotation);
-            store.save(&catalog)?;
+            state.catalog.add_item(fact, annotation);
             Ok(json!({ "id": id }))
-        }
+        }),
         "update_item" => {
-            let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let changes = {
-                let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let (changes, snapshot) = repo().update(|state| {
+                let id = arg_string(args, "id").ok_or("缺少 id")?;
+                let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
                 let before = item.annotation.clone();
                 let ann = &mut item.annotation;
 
@@ -829,82 +831,69 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 if let Some(order) = args.get("sort_order").and_then(|v| v.as_i64()) {
                     ann.sort_order = order as i32;
                 }
-                annotation_changes(&before, &item.annotation)
-            };
-
-            store.save(&catalog)?;
-            let snapshot = catalog
-                .items
-                .iter()
-                .find(|i| i.fact.id.0 == id)
-                .ok_or("条目不存在")?;
-            let preview = write_preview(snapshot, &changes)?;
+                let changes = annotation_changes(&before, &item.annotation);
+                let snapshot = item.clone();
+                Ok((changes, snapshot))
+            })?;
+            let preview = write_preview(&snapshot, &changes)?;
             Ok(json!({ "updated": true, "preview": preview, "changes": changes.len() }))
         }
-        "delete_item" => {
+        "delete_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let removed = catalog.delete(&ItemId(id));
+            let removed = state.catalog.delete(&ItemId(id));
             if !removed {
                 return Err("条目不存在".to_string());
             }
-            store.save(&catalog)?;
             Ok(json!({ "deleted": true }))
-        }
-        "add_tag" => {
+        }),
+        "add_tag" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let tag = arg_string(args, "tag").ok_or("缺少 tag")?;
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             if !item.annotation.tags.contains(&tag) {
                 item.annotation.tags.push(tag);
             }
-            store.save(&catalog)?;
             Ok(json!({ "updated": true }))
-        }
-        "remove_tag" => {
+        }),
+        "remove_tag" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let tag = arg_string(args, "tag").ok_or("缺少 tag")?;
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.tags.retain(|t| t != &tag);
-            store.save(&catalog)?;
             Ok(json!({ "updated": true }))
-        }
-        "set_group" => {
+        }),
+        "set_group" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let group = arg_string(args, "group").unwrap_or_default();
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.group = if group.is_empty() { None } else { Some(group) };
-            store.save(&catalog)?;
             Ok(json!({ "updated": true }))
-        }
-        "pin_item" => {
+        }),
+        "pin_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.pinned = true;
-            store.save(&catalog)?;
             Ok(json!({ "pinned": true }))
-        }
-        "unpin_item" => {
+        }),
+        "unpin_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.pinned = false;
-            store.save(&catalog)?;
             Ok(json!({ "pinned": false }))
-        }
-        "hide_item" => {
+        }),
+        "hide_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.hidden = true;
-            store.save(&catalog)?;
             Ok(json!({ "hidden": true }))
-        }
-        "show_item" => {
+        }),
+        "show_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
-            let item = find_mut(&mut catalog, &id).ok_or("条目不存在")?;
+            let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.hidden = false;
-            store.save(&catalog)?;
             Ok(json!({ "hidden": false }))
-        }
-        "import_items" => {
+        }),
+        "import_items" => repo().update(|state| {
             let items = args
                 .get("items")
                 .and_then(|v| v.as_array())
@@ -912,12 +901,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let mut count = 0;
             for entry in items {
                 let (fact, annotation) = build_item(entry)?;
-                catalog.add_item(fact, annotation);
+                state.catalog.add_item(fact, annotation);
                 count += 1;
             }
-            store.save(&catalog)?;
             Ok(json!({ "imported": count }))
-        }
+        }),
         other => Err(format!("未知工具: {other}")),
     }
 }
@@ -935,15 +923,25 @@ fn dispatch(message: &Value) -> Option<Value> {
         return None;
     }
     // Agent 接入总开关关闭时，拒绝所有请求（包括 initialize / tools/list / tools/call）。
-    if !load_config().agent.enabled {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32001,
-                "message": "Agent 接入已在 QuickLaunch 设置中关闭（设置 → Agent 与网页 → 启用 Agent 接入）"
-            }
-        }));
+    match repo().load() {
+        Ok(state) if state.config.agent.enabled => {}
+        Ok(_) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": "Agent 接入已在 QuickLaunch 设置中关闭（设置 → Agent 与网页 → 启用 Agent 接入）"
+                }
+            }));
+        }
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32002, "message": format!("状态仓库不可用：{e}") }
+            }));
+        }
     }
 
     let result = match method {

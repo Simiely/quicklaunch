@@ -46,21 +46,20 @@ cargo build --release
 # 产物：target\release\quicklaunch.exe
 ```
 
-当前测试数：39（`cargo test --release`）。已知 `cargo build --release` 有 27 条编译告警，作为技术债记录，暂不作为门禁失败条件。
+当前测试数：52（`cargo test --release`）。已知 `cargo build --release` 有编译告警，作为技术债记录，暂不作为门禁失败条件。
 
 ## Windows 发布/部署步骤
 
 1. 停止正在运行的 `quicklaunch.exe`。
 2. 备份现有 `quicklaunch.exe`。
 3. 复制 `target\release\quicklaunch.exe` 到发布目录。
-4. 把 `third_party\Everything\Everything3_x64.dll` 复制到 `quicklaunch.exe` 同目录（使用 Everything 后端时需要）。
-5. 启动新版；`config.toml`、`catalog.json`、`urls.json`、`icons/` 保持原样，不覆盖。
-6. 打开设置窗口确认版本号为 `v0.2.5`。
+4. 启动新版；`state.json`、`icons/` 保持原样，不覆盖。
+6. 打开设置窗口确认版本号为 `v0.2.11`。
 
 ## 发布检查清单
 
 - [ ] 设置窗口版本号与 `Cargo.toml` 一致
-- [ ] `cargo test --release` 全部通过（当前 39 项）
+- [ ] `cargo test --release` 全部通过（当前 52 项）
 - [ ] 本地门禁 `pwsh tools/check-local.ps1` 通过
 - [ ] 运行数据和个人配置未被提交到 Git
 - [ ] `third_party/Everything/` 的 DLL 与许可证说明随仓库保留

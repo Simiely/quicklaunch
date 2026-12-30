@@ -5,10 +5,8 @@
 //! `/api/data` 返回 JSON，`/icon?i=N` 返回网址缓存图标。
 //! 页面只读；参数修改由设置窗口或 MCP Agent 完成。
 
-use crate::config::Config;
 use crate::core::{EntryKind, ItemId};
-use crate::provider::UrlEntry;
-use crate::storage::CatalogStore;
+use crate::repository::{signal_reload_in, AppState, Repository};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,15 +25,9 @@ pub fn reload_signal_path() -> PathBuf {
     data_dir().join("reload.signal")
 }
 
-/// 通知正在运行的 quicklaunch 重新读取 config.toml / urls.json / catalog.json。
+/// 通知正在运行的 quicklaunch 重新读取 state.json。
 pub fn signal_reload() {
-    let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let _ = std::fs::write(reload_signal_path(), stamp.to_string());
+    signal_reload_in(&data_dir());
 }
 
 pub fn is_running() -> bool {
@@ -82,13 +74,6 @@ pub fn ensure_started() -> u16 {
     port
 }
 
-fn read_urls(path: &PathBuf) -> Vec<UrlEntry> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<UrlEntry>>(&t).ok())
-        .unwrap_or_default()
-}
-
 fn fnv1a(url: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in url.bytes() {
@@ -102,13 +87,6 @@ fn url_icon_path(url: &str) -> PathBuf {
     data_dir()
         .join("icons")
         .join(format!("{:016x}.ico", fnv1a(url)))
-}
-
-fn load_config() -> (Config, PathBuf) {
-    let dir = data_dir();
-    let cfg = Config::load(&dir.join("config.toml")).unwrap_or_else(|_| Config::default());
-    let url_path = dir.join(&cfg.scan.url_file);
-    (cfg, url_path)
 }
 
 struct ViewItem {
@@ -126,12 +104,10 @@ struct ViewItem {
     has_icon: bool,
 }
 
-/// 合并 catalog.json 与 urls.json，避免 Agent 改完网址但 GUI 尚未重载时网页不同步。
-fn collect_items(url_entries: &[UrlEntry]) -> Vec<ViewItem> {
-    let dir = data_dir();
-    let catalog = CatalogStore::new(dir.join("catalog.json"))
-        .load()
-        .unwrap_or_default();
+/// 从统一状态仓库的 catalog + urls 生成网页视图；urls 是网址条目的唯一来源。
+fn collect_items(state: &AppState) -> Vec<ViewItem> {
+    let url_entries = &state.urls;
+    let catalog = &state.catalog;
     let mut out: Vec<ViewItem> = Vec::new();
     let mut seen_urls: Vec<String> = Vec::new();
 
@@ -209,10 +185,11 @@ fn collect_items(url_entries: &[UrlEntry]) -> Vec<ViewItem> {
     out
 }
 
-fn build_data_json() -> Value {
-    let (cfg, url_path) = load_config();
-    let entries = read_urls(&url_path);
-    let items = collect_items(&entries);
+fn build_data_json() -> Result<Value, String> {
+    let state = Repository::from_data_dir().load()?;
+    let cfg = &state.config;
+    let entries = &state.urls;
+    let items = collect_items(&state);
     let program_count = items.iter().filter(|i| i.kind == "program").count();
     let url_count = items.iter().filter(|i| i.kind == "url").count();
     let other_count = items.len() - program_count - url_count;
@@ -238,7 +215,8 @@ fn build_data_json() -> Value {
         })
         .collect();
 
-    json!({
+    let _ = entries;
+    Ok(json!({
         "web_url": url(),
         "counts": {
             "all": items.len(),
@@ -254,9 +232,11 @@ fn build_data_json() -> Value {
             "start_menu": cfg.scan.start_menu,
             "desktop": cfg.scan.desktop,
             "extra_folders": cfg.scan.extra_folders,
+            "include_network_drives": cfg.search.include_network_drives,
+            "excluded_paths": cfg.search.excluded_paths,
         },
         "items": items_json
-    })
+    }))
 }
 
 fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
@@ -281,17 +261,24 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
 
     match path {
         "/" | "/index.html" => respond(&mut stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()),
-        "/api/data" => {
-            let body = serde_json::to_vec(&build_data_json()).unwrap_or_else(|_| b"{}".to_vec());
-            respond(&mut stream, 200, "application/json; charset=utf-8", &body)
-        }
+        "/api/data" => match build_data_json() {
+            Ok(data) => {
+                let body = serde_json::to_vec(&data).unwrap_or_else(|_| b"{}".to_vec());
+                respond(&mut stream, 200, "application/json; charset=utf-8", &body)
+            }
+            Err(e) => {
+                let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_else(|_| b"{}".to_vec());
+                respond(&mut stream, 500, "application/json; charset=utf-8", &body)
+            }
+        },
         "/icon" => {
             let idx: Option<usize> = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("i=").and_then(|v| v.parse().ok()));
-            let (_, url_path) = load_config();
-            let entries = read_urls(&url_path);
-            let items = collect_items(&entries);
+            let items = Repository::from_data_dir()
+                .load()
+                .map(|state| collect_items(&state))
+                .unwrap_or_default();
             if let Some(i) = idx {
                 if let Some(item) = items.get(i) {
                     if item.kind == "url" {

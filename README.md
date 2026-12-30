@@ -2,7 +2,7 @@
 
 低常驻、快响应的 Windows 快速启动器：本地应用/网址启动、Arke / Everything 本地文件检索、卡片注解、MCP 接入与本地管理网页。
 
-当前版本：**v0.2.5**
+当前版本：**v0.2.11**
 
 ## 特性
 
@@ -27,7 +27,7 @@ cargo test --release
 # 启动后可执行 `quicklaunch mcp` 进入 MCP stdio 服务
 ```
 
-发布时把 `quicklaunch.exe`、同目录的 `Everything3_x64.dll`（如果使用 Everything 后端）放在同一目录即可；配置与数据保持便携，默认读写 exe 所在目录。
+发布时只需把 `quicklaunch.exe` 放在同一目录即可；配置与数据保持便携，统一保存在 exe 所在目录的 `state.json`。Everything 后端通过本机 IPC 查询，不再要求把 `Everything3_x64.dll` 放进程序目录。
 
 详细说明见 [使用指南](docs/usage.md)、[MCP 与本地管理](docs/mcp.md)、[发布与验证](docs/release.md)。
 

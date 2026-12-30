@@ -20,33 +20,33 @@ related: ["docs.release:see-also"]
 依赖方向单向：
 
 ```text
-core（纯逻辑） ← provider（来源） ← storage（持久化）
-                                  ↖ config（TOML 配置）
+core（纯逻辑） ← provider（来源）
+repository（统一状态仓库 state.json）
 platform（Win32 隔离） → ui（渲染）
-mcp / web（外围接口）
+mcp / web（外围接口，共用 repository）
 ```
 
 - `src/core/`：`item`（Fact / Annotation / Item）、`provider`（SourceProvider 契约）、`catalog`（事实合并与注解黑板）、`query`（过滤→打分→排序管道）、`preview`（只读 HTML 预览与变更对照）。不依赖 Windows。
 - `src/provider/`：`shortcuts`、`urls`、`everything`、`arke` 来源适配。
-- `src/storage.rs`：Catalog JSON 持久化，临时文件 + 原子替换。
-- `src/config.rs`：TOML 配置；数据目录固定为 exe 所在目录（非 Windows 为 `./data`）。
-- `src/platform/`：`win.rs`（主窗口、自绘列表/详情、预览、热键、托盘、窗口效果、本地文件检索、设置窗口）、`everything.rs`（Everything SDK 绑定）、`winres.rs`（资源/图标）。
+- `src/repository.rs`：统一状态仓库（`state.json`、schema 版本、命名锁、事务、带 `.bak` 的原子替换、旧数据导入）。
+- `src/config.rs`：配置结构与默认值；数据目录固定为 exe 所在目录（非 Windows 为 `./data`）。
+- `src/platform/`：`win.rs`（主窗口、自绘列表/详情、预览、热键与独立钩子线程、托盘、窗口效果、本地文件检索、设置窗口）、`winres.rs`（资源/图标）；`everything.rs` 仅保留未编译使用的 SDK3 绑定，主进程不加载 DLL。
 - `src/mcp.rs`：标准 MCP stdio 服务；`src/web.rs`：本地管理网页；`src/ui/mod.rs`：`Render` trait 与无 Windows 文本壳。
 
 ## 启动与查询数据流
 
 1. `main.rs` 判断 `quicklaunch mcp` 进入 MCP；否则通过命名互斥体保证单实例。
-2. 读取数据目录 `config.toml`（不存在则写默认配置）；加载 `catalog.json`；扫描快捷方式与 `urls.json`，`catalog.upsert_facts` 合并事实并保留注解；保存后进入平台层。
-3. Windows 消息循环中，输入变化触发查询：应用/网址从内存 Catalog 检索；本地文件调用 Arke 或 Everything 后端获取候选，再统一去重、筛选、排序并截断到 `max_results`。
+2. `Repository::load` 读取 `state.json`（首次启动自动导入旧 `config.toml`/`urls.json`/`catalog.json`）；扫描快捷方式与网址后一次事务提交，保留现有注解。
+3. Windows 消息循环中，输入变化触发查询：应用/网址从内存 Catalog 检索；本地文件调用 Arke 或 Everything 后端获取候选，再统一去重、筛选、排序并截断到 `max_results`。非相关度排序的元数据 stat 下放后台 worker。
 4. 右侧详情面板按选中项异步加载预览；`Ctrl+D` 切换显隐；窗口效果为默认纯深色或旧版亚克力。
-5. MCP / 网页写配置、网址或注解后写 `reload.signal`；800ms 定时器检测并重载配置、重注册热键与刷新列表。
+5. MCP / 网页通过 `Repository::update` 事务写入配置、网址或注解，成功后写 `reload.signal`；800ms 定时器检测并热重载配置、重注册热键与刷新列表。
 
 ## 约束与已知技术债
 
 - **核心隔离**：Win32 / UI 类型不得进入 `core/`。
-- **后端边界**：不直读 `Everything.db`；Everything 依赖官方 SDK / IPC 与后台客户端；`Everything3_x64.dll` 需位于 exe 同目录。
-- **便携数据**：运行时文件不进入 Git；`.gitignore` 已忽略配置、索引、图标缓存、预览和信号文件。
-- **代码规模**：`src/platform/win.rs` 约 8905 行，是后续拆分的重点；文档整理阶段保持行为不变。
+- **外部检索边界**：不直读 `Everything.db`；主进程 Everything 只走旧版 `WM_COPYDATA` IPC（2s watchdog），不加载 `Everything3_x64.dll`；Arke 命名管道使用重叠 I/O（总预算 1.2s、代际取消）。Everything SDK3 如确需使用，只能放外部 helper 进程。
+- **便携数据**：统一 `state.json`，运行时文件不进入 Git；`.gitignore` 已忽略状态文件、索引、图标缓存、预览和信号文件。
+- **代码规模**：`src/platform/win.rs` 仍是后续拆分重点；`src/storage.rs` 已不再编译引用，待删除。
 - **第三方**：`third_party/Everything/Everything3_x64.dll`（SDK 3.0.1.12）及其许可证说明见 [third_party/Everything/README.md](../third_party/Everything/README.md)。
 
 ## 相关
