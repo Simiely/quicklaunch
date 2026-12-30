@@ -12,8 +12,8 @@ use crate::provider::shortcuts::make_fact;
 use crate::provider::UrlEntry;
 use crate::config::{
     clamp_max_results, parse_glass_tint, AgentConfig, AppearanceConfig, Config, FileBackend,
-    FileSort, GlassMode, HotkeyConfig, ScanConfig, SearchConfig, UiConfig, DEFAULT_GLASS_TINT,
-    MAX_RESULTS_LIMIT,
+    FileSort, GlassMode, HotkeyConfig, ScanConfig, SearchConfig, StartupConfig, UiConfig,
+    DEFAULT_GLASS_TINT, MAX_RESULTS_LIMIT,
 };
 use crate::repository::{AppState, Repository};
 use crate::updater::{self, UpdateInfo};
@@ -36,14 +36,14 @@ use std::time::{Instant, SystemTime};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{BOOL, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BLURBEHIND, DWM_BB_BLURREGION,
     DWM_BB_ENABLE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
-    GetDIBits, BITMAPINFO, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, RGBQUAD, AC_SRC_ALPHA, AC_SRC_OVER,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
+    GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, RGBQUAD, AC_SRC_ALPHA, AC_SRC_OVER,
     GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, TEXTMETRICW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, StretchBlt, SRCCOPY,
     ValidateRect,
     IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetViewportOrgEx, UpdateWindow,
@@ -60,6 +60,10 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 const CF_DIB_FORMAT: u16 = 8;
 const CF_UNICODETEXT_FORMAT: u16 = 13;
@@ -161,6 +165,7 @@ const WM_APP_ICON: u32 = WM_APP + 2;
 const WM_APP_SEARCH_RESULTS: u32 = WM_APP + 3;
 const WM_APP_PREVIEW: u32 = WM_APP + 4;
 const WM_APP_UPDATE: u32 = WM_APP + 5;
+const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 7;
 /// 设置页完成更新助手启动后，请求主窗口正常销毁并退出消息循环（清理托盘与设置窗）。
 const WM_APP_QUIT_FOR_UPDATE: u32 = WM_APP + 6;
 const TIMER_FILE_RETRY: usize = 2;
@@ -280,6 +285,209 @@ impl Drop for AlphaPaintScope {
     fn drop(&mut self) {
         ALPHA_PAINT_ACTIVE.store(self.prev, Ordering::SeqCst);
     }
+}
+
+/// 一帧只向窗口表面提交一次的离屏合成面。主窗口与搜索 EDIT 各持有一个，按尺寸复用，
+/// 避免每次按键/重绘都分配整块 DIB。绘制期间所有 `ui_alpha_text` / `ui_opaque_layer`
+/// 都把像素合成到当前 FrameSurface 的预乘 ARGB 缓冲里，最后统一 BitBlt 到窗口 DC。
+struct FrameSurface {
+    dc: HDC,
+    bmp: *mut std::ffi::c_void,
+    old_bmp: *mut std::ffi::c_void,
+    bits: *mut std::ffi::c_void,
+    w: i32,
+    h: i32,
+}
+
+impl FrameSurface {
+    const fn new() -> Self {
+        Self {
+            dc: ptr::null_mut(),
+            bmp: ptr::null_mut(),
+            old_bmp: ptr::null_mut(),
+            bits: ptr::null_mut(),
+            w: 0,
+            h: 0,
+        }
+    }
+}
+
+static mut FRAME_MAIN: FrameSurface = FrameSurface::new();
+static mut FRAME_EDIT: FrameSurface = FrameSurface::new();
+/// 当前正在合成的离屏面；为空时 helper 走旧的直接写入目标 DC 路径。
+static mut FRAME_CURRENT: *mut FrameSurface = ptr::null_mut();
+/// 当前窗口 DC（BeginBufferedPaint 用其创建临时 32 位缓冲，不直接向其提交）。
+static mut FRAME_TARGET_HDC: HDC = ptr::null_mut();
+
+unsafe fn frame_surface_ensure(surface: &mut FrameSurface, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    if !surface.dc.is_null() && surface.w == w && surface.h == h && !surface.bmp.is_null() {
+        return true;
+    }
+    if surface.dc.is_null() {
+        surface.dc = CreateCompatibleDC(ptr::null_mut());
+        if surface.dc.is_null() {
+            return false;
+        }
+    }
+    if !surface.bmp.is_null() {
+        SelectObject(surface.dc, surface.old_bmp);
+        DeleteObject(surface.bmp);
+        surface.bmp = ptr::null_mut();
+        surface.bits = ptr::null_mut();
+    }
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h, // top-down，与窗口表面坐标一致
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+    let bmp = CreateDIBSection(
+        surface.dc,
+        &bi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        ptr::null_mut(),
+        0,
+    );
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        return false;
+    }
+    surface.old_bmp = SelectObject(surface.dc, bmp);
+    surface.bmp = bmp;
+    surface.bits = bits;
+    surface.w = w;
+    surface.h = h;
+    true
+}
+
+unsafe fn frame_surface_release(surface: &mut FrameSurface) {
+    if !surface.dc.is_null() {
+        if !surface.bmp.is_null() {
+            SelectObject(surface.dc, surface.old_bmp);
+            DeleteObject(surface.bmp);
+        }
+        DeleteDC(surface.dc);
+    }
+    *surface = FrameSurface::new();
+}
+
+/// 进入一次离屏绘制：设置当前目标面与窗口 DC，离开自动恢复。
+struct FrameScope {
+    prev: *mut FrameSurface,
+    prev_target: HDC,
+}
+
+impl FrameScope {
+    unsafe fn enter(surface: *mut FrameSurface, window_hdc: HDC, w: i32, h: i32) -> Option<(Self, HDC)> {
+        if !frame_surface_ensure(&mut *surface, w, h) {
+            return None;
+        }
+        let scope = Self {
+            prev: FRAME_CURRENT,
+            prev_target: FRAME_TARGET_HDC,
+        };
+        FRAME_CURRENT = surface;
+        FRAME_TARGET_HDC = window_hdc;
+        Some((scope, (*surface).dc))
+    }
+}
+
+impl Drop for FrameScope {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            FRAME_CURRENT = self.prev;
+            FRAME_TARGET_HDC = self.prev_target;
+        }
+    }
+}
+
+/// 把预乘 ARGB 的图层像素 source-over 合成到当前离屏面。返回是否已合成。
+unsafe fn frame_blend_premul(bounds: RECT, pixels: *const RGBQUAD, stride: i32) -> bool {
+    let frame = FRAME_CURRENT;
+    if frame.is_null() || (*frame).bits.is_null() || pixels.is_null() {
+        return false;
+    }
+    let fw = (*frame).w;
+    let fh = (*frame).h;
+    let x0 = bounds.left.max(0);
+    let y0 = bounds.top.max(0);
+    let x1 = bounds.right.min(fw);
+    let y1 = bounds.bottom.min(fh);
+    if x1 <= x0 || y1 <= y0 {
+        return true;
+    }
+    let dst_base = (*frame).bits as *mut u32;
+    let src_stride = stride.max(0) as usize;
+    for y in y0..y1 {
+        let sy = (y - bounds.top) as usize;
+        let sx = (x0 - bounds.left) as usize;
+        let src_row = pixels.add(sy * src_stride + sx);
+        let dst_row = dst_base.add(y as usize * fw as usize + x0 as usize);
+        for x in 0..(x1 - x0) as usize {
+            let sp = &*src_row.add(x);
+            let sa = sp.rgbReserved as u32;
+            if sa == 0 {
+                continue;
+            }
+            let dp = &mut *dst_row.add(x);
+            if sa == 255 {
+                *dp = sp.rgbBlue as u32
+                    | ((sp.rgbGreen as u32) << 8)
+                    | ((sp.rgbRed as u32) << 16)
+                    | 0xff00_0000;
+                continue;
+            }
+            let inv = 255 - sa;
+            let d = *dp;
+            let da = (d >> 24) & 0xff;
+            let dr = (d >> 16) & 0xff;
+            let dg = (d >> 8) & 0xff;
+            let db = d & 0xff;
+            let br = sp.rgbRed as u32 + (dr * inv + 127) / 255;
+            let bg = sp.rgbGreen as u32 + (dg * inv + 127) / 255;
+            let bb = sp.rgbBlue as u32 + (db * inv + 127) / 255;
+            let ba = sa + (da * inv + 127) / 255;
+            *dp = (ba.min(255) << 24)
+                | (br.min(255) << 16)
+                | (bg.min(255) << 8)
+                | bb.min(255);
+        }
+    }
+    true
+}
+
+/// 提交当前离屏面的指定脏矩形到窗口 DC（唯一一次窗口表面写入）。
+unsafe fn frame_commit(surface: *mut FrameSurface, window_hdc: HDC, dirty: &RECT) {
+    if surface.is_null() || (*surface).dc.is_null() || dirty.right <= dirty.left || dirty.bottom <= dirty.top {
+        return;
+    }
+    BitBlt(
+        window_hdc,
+        dirty.left,
+        dirty.top,
+        dirty.right - dirty.left,
+        dirty.bottom - dirty.top,
+        (*surface).dc,
+        dirty.left,
+        dirty.top,
+        SRCCOPY,
+    );
 }
 
 const CARET_BLINK_FALLBACK_MS: u32 = 530;
@@ -2020,14 +2228,14 @@ unsafe fn show_launcher(hwnd: HWND, app: &mut App) {
     SetWindowTextW(app.edit, empty.as_ptr());
     app.ime_composing = false;
     refresh_list(app);
-    // 重绘搜索框底层（清掉上次可能残留的占位文字）后再画占位层
-    InvalidateRect(app.edit, ptr::null(), 1);
-    UpdateWindow(app.edit);
+    // 状态全部更新完后合并为一次重绘：去掉各子窗口的 UpdateWindow 串联，
+    // 主窗口与搜索框各自离屏合成后只提交一次。
+    InvalidateRect(app.edit, ptr::null(), 0);
     if !app.placeholder.is_null() {
         InvalidateRect(app.placeholder, ptr::null(), 0);
-        UpdateWindow(app.placeholder);
     }
-    InvalidateRect(hwnd, ptr::null(), 1);
+    InvalidateRect(hwnd, ptr::null(), 0);
+    RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_ALLCHILDREN | RDW_UPDATENOW);
     SHOWN_AT = Some(Instant::now());
     activate_window(hwnd, app.edit);
     reset_caret_blink(app);
@@ -4736,7 +4944,7 @@ unsafe fn refresh_list(app: &mut App) {
     let now_empty = len == 0;
     if now_empty != app.prev_empty {
         app.prev_empty = now_empty;
-        InvalidateRect(app.edit, ptr::null(), 1);
+        InvalidateRect(app.edit, ptr::null(), 0);
     }
     if !app.placeholder.is_null() {
         sync_placeholder_window(app);
@@ -4781,17 +4989,16 @@ unsafe fn switch_search_mode(app: &mut App, mode: SearchMode) {
     KillTimer(app.hwnd, TIMER_FILE_RETRY);
     refresh_list(app);
     layout_window(app.hwnd, app);
-    // 模式切换后占位文字变化：先重绘编辑框底色清掉旧字，再重绘占位层，避免两层文字叠影
+    // 模式切换后占位文字变化：统一合并为一次重绘，不再先描边再画字。
     if !app.edit.is_null() {
-        InvalidateRect(app.edit, ptr::null(), 1);
-        UpdateWindow(app.edit);
+        InvalidateRect(app.edit, ptr::null(), 0);
     }
     if !app.placeholder.is_null() {
         InvalidateRect(app.placeholder, ptr::null(), 0);
-        UpdateWindow(app.placeholder);
     }
     if !app.hwnd.is_null() {
-        InvalidateRect(app.hwnd, ptr::null(), 1);
+        InvalidateRect(app.hwnd, ptr::null(), 0);
+        RedrawWindow(app.hwnd, ptr::null(), ptr::null_mut(), RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 }
 
@@ -5180,11 +5387,9 @@ unsafe fn sync_placeholder_window(app: &App) {
     );
     if show {
         InvalidateRect(app.placeholder, ptr::null(), 0);
-        UpdateWindow(app.placeholder);
     }
     if alpha_mode && !app.edit.is_null() {
         InvalidateRect(app.edit, ptr::null(), 0);
-        UpdateWindow(app.edit);
     }
 }
 
@@ -5458,26 +5663,34 @@ unsafe extern "system" fn edit_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let app_ref = &*app;
-    if MAIN_ALPHA_GLASS.load(Ordering::SeqCst) {
-        if msg == WM_ERASEBKGND {
-            return 1;
-        }
-        if msg == WM_PAINT {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() {
-                // EDIT 是独立子窗口，WM_PAINT 不经过主窗口绘制流程；用 RAII 作用域开启
-                // 逐像素 alpha 合成，离开（含提前返回/panic）自动恢复，避免 alpha=0 不可见。
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    if MAIN_ALPHA_GLASS.load(Ordering::SeqCst) && msg == WM_PAINT {
+        let mut ps: PAINTSTRUCT = zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_null() {
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let edit_frame = ptr::addr_of_mut!(FRAME_EDIT);
+            if let Some((frame_scope, frame_dc)) =
+                FrameScope::enter(edit_frame, hdc, client.right - client.left, client.bottom - client.top)
+            {
+                FillRect(frame_dc, &client, GetStockObject(4) as HBRUSH);
+                {
+                    let _alpha_paint = AlphaPaintScope::enter(true);
+                    paint_edit_alpha(hwnd, frame_dc, client);
+                }
+                frame_commit(edit_frame, hdc, &ps.rcPaint);
+                drop(frame_scope);
+            } else {
+                // 离屏面分配失败时退回旧路径，保证输入框仍可见。
                 let _alpha_paint = AlphaPaintScope::enter(true);
                 paint_edit_alpha(hwnd, hdc, ps.rcPaint);
-                EndPaint(hwnd, &ps);
             }
-            if !app_ref.placeholder.is_null() && IsWindowVisible(app_ref.placeholder) != 0 {
-                InvalidateRect(app_ref.placeholder, ptr::null(), 0);
-                UpdateWindow(app_ref.placeholder);
-            }
-            return 0;
+            EndPaint(hwnd, &ps);
         }
+        return 0;
     }
     if msg == WM_KEYDOWN || msg == 0x0102 {
         // 0x0102 = WM_CHAR：输入/按键都会重置空闲裁剪计时
@@ -5746,6 +5959,13 @@ const SET_NAV_TITLES: [&str; SET_PAGE_COUNT] = [
 ];
 const SET_MOD_LABELS: [&str; 4] = ["Win", "Alt", "Ctrl", "Shift"];
 
+/// 设置页更新请求使用全局单调代际，永不复用：旧窗口/旧线程的事件即使因 HWND 回收
+/// 投递到新设置窗口，也会因代际不匹配被丢弃。与搜索/图标/预览的 gen/seq 规则一致。
+static NEXT_UPDATE_REQ: AtomicU64 = AtomicU64::new(1);
+fn next_update_req() -> u64 {
+    NEXT_UPDATE_REQ.fetch_add(1, Ordering::Relaxed)
+}
+
 /// 设置页「关于与更新」的界面状态；后台检查/下载线程只通过 WM_APP_UPDATE 回投结果。
 #[derive(Clone)]
 enum UpdUi {
@@ -5770,14 +5990,97 @@ enum UpdUi {
     },
     Error {
         message: String,
-        info: Option<UpdateInfo>,
+        retry: UpdateRetry,
     },
 }
 
-enum UpdateEvent {
+/// Error 状态显式记录「重试」要执行的下一动作，避免根据失败信息猜测重试语义。
+#[derive(Clone)]
+enum UpdateRetry {
+    Recheck,
+    Download(UpdateInfo),
+    Install(UpdateInfo),
+}
+
+struct UpdateEvent {
+    req: u64,
+    kind: UpdateEventKind,
+}
+
+enum UpdateEventKind {
     CheckDone(Result<updater::CheckOutcome, String>),
     /// 下载暂存结果；第二个字段是发起下载时的版本信息，失败后重试仍可用。
     Staged(Result<UpdateInfo, String>, UpdateInfo),
+}
+
+const AUTOSTART_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE_NAME: &str = "QuickLaunch";
+
+fn autostart_command(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// 按设置写入/移除当前用户的开机启动项（HKCU Run）。
+/// 写入当前 exe 的带引号绝对路径；关闭时只删除我们的 value，不影响其它启动项。
+unsafe fn sync_windows_autostart(enabled: bool) -> Result<(), String> {
+    let reg_path = wide(AUTOSTART_REG_PATH);
+    let value_name = wide(AUTOSTART_VALUE_NAME);
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("读取当前程序路径失败：{e}"))?;
+        let command = autostart_command(&exe);
+        let data = wide(&command);
+        let mut key: HKEY = ptr::null_mut();
+        let mut disposition: u32 = 0;
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            reg_path.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut key,
+            &mut disposition,
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(format!("写入开机启动项失败（Win32 错误 {rc}）"));
+        }
+        let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+        let rc = RegSetValueExW(
+            key,
+            value_name.as_ptr(),
+            0,
+            REG_SZ,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+        RegCloseKey(key);
+        if rc != ERROR_SUCCESS {
+            return Err(format!("写入开机启动项失败（Win32 错误 {rc}）"));
+        }
+        Ok(())
+    } else {
+        let mut key: HKEY = ptr::null_mut();
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            reg_path.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        );
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(format!("打开开机启动项失败（Win32 错误 {rc}）"));
+        }
+        let rc = RegDeleteValueW(key, value_name.as_ptr());
+        RegCloseKey(key);
+        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+            return Err(format!("移除开机启动项失败（Win32 错误 {rc}）"));
+        }
+        Ok(())
+    }
 }
 
 struct SettingsState {
@@ -5788,6 +6091,8 @@ struct SettingsState {
     mods: [bool; 4],
     start_menu: bool,
     desktop: bool,
+    /// 是否随 Windows 登录自动在后台启动（写入 HKCU Run 启动项）。
+    start_with_windows: bool,
     extra_folders: Vec<String>,
     /// 是否在结果列表显示详情第二行。
     show_details: bool,
@@ -5838,6 +6143,8 @@ struct SettingsState {
     // 关于与更新页（不参与设置保存）
     update: UpdUi,
     update_cancel: Option<Arc<AtomicBool>>,
+    /// 当前更新请求代际；事件代际不匹配时一律丢弃。
+    update_req: Option<u64>,
 }
 
 fn ql_data_dir() -> PathBuf {
@@ -5984,7 +6291,7 @@ unsafe fn apply_glass_mode(hwnd: HWND, mode: GlassMode, tint_argb: u32) -> bool 
         hwnd,
         ptr::null::<RECT>(),
         ptr::null_mut(),
-        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
     );
     if !app.is_null() && (*app).hwnd == hwnd {
         if MAIN_ALPHA_GLASS.load(Ordering::SeqCst) {
@@ -6079,7 +6386,7 @@ fn st_content_viewport(sh: i32, dpi: u32) -> (i32, i32) {
 
 fn st_page_bottom_logical(page: usize) -> f32 {
     match page {
-        0 => 748.0,
+        0 => 796.0,
         1 => 580.0,
         2 => 478.0,
         3 => 874.0,
@@ -6169,36 +6476,36 @@ fn st_max_edit_rect(dpi: u32) -> RECT {
     )
 }
 fn st_check_start_rect(dpi: u32) -> RECT {
-    st_logical_rect(238.0, 266.0, 305.0, 44.0, dpi)
+    st_logical_rect(238.0, 314.0, 305.0, 44.0, dpi)
 }
 fn st_check_desktop_rect(dpi: u32) -> RECT {
-    st_logical_rect(553.0, 266.0, 305.0, 44.0, dpi)
+    st_logical_rect(553.0, 314.0, 305.0, 44.0, dpi)
 }
 fn st_folder_add_rect(dpi: u32) -> RECT {
-    st_logical_rect(766.0, 318.0, 92.0, 32.0, dpi)
+    st_logical_rect(766.0, 366.0, 92.0, 32.0, dpi)
 }
 fn st_folder_remove_rect(dpi: u32) -> RECT {
-    st_logical_rect(662.0, 318.0, 96.0, 32.0, dpi)
+    st_logical_rect(662.0, 366.0, 96.0, 32.0, dpi)
 }
 fn st_folder_list_rect(sw: i32, dpi: u32) -> RECT {
     st_rc(
         px(dpi, 238.0),
-        px(dpi, 356.0),
+        px(dpi, 404.0),
         st_card_inner_right(sw, dpi),
-        px(dpi, 430.0),
+        px(dpi, 478.0),
     )
 }
 fn st_glass_none_rect(dpi: u32) -> RECT {
-    st_logical_rect(238.0, 490.0, 305.0, 86.0, dpi)
+    st_logical_rect(238.0, 538.0, 305.0, 86.0, dpi)
 }
 fn st_glass_legacy_rect(dpi: u32) -> RECT {
-    st_logical_rect(553.0, 490.0, 305.0, 86.0, dpi)
+    st_logical_rect(553.0, 538.0, 305.0, 86.0, dpi)
 }
 fn st_glass_tint_swatch_rect(dpi: u32) -> RECT {
-    st_logical_rect(646.0, 585.0, 30.0, 32.0, dpi)
+    st_logical_rect(646.0, 633.0, 30.0, 32.0, dpi)
 }
 fn st_glass_tint_field_rect(dpi: u32) -> RECT {
-    st_logical_rect(684.0, 585.0, 172.0, 32.0, dpi)
+    st_logical_rect(684.0, 633.0, 172.0, 32.0, dpi)
 }
 fn st_glass_tint_edit_rect(dpi: u32) -> RECT {
     let r = st_glass_tint_field_rect(dpi);
@@ -6209,11 +6516,14 @@ fn st_glass_tint_edit_rect(dpi: u32) -> RECT {
         r.bottom - px(dpi, 6.0),
     )
 }
+fn st_autostart_switch_rect(dpi: u32) -> RECT {
+    st_logical_rect(814.0, 222.0, 44.0, 26.0, dpi)
+}
 fn st_details_switch_rect(dpi: u32) -> RECT {
-    st_logical_rect(814.0, 640.0, 44.0, 26.0, dpi)
+    st_logical_rect(814.0, 688.0, 44.0, 26.0, dpi)
 }
 fn st_preview_switch_rect(dpi: u32) -> RECT {
-    st_logical_rect(814.0, 688.0, 44.0, 26.0, dpi)
+    st_logical_rect(814.0, 736.0, 44.0, 26.0, dpi)
 }
 
 // —— 网址书签页 ——
@@ -7003,6 +7313,7 @@ unsafe fn open_settings(main_hwnd: HWND) {
         mods,
         start_menu: cfg.scan.start_menu,
         desktop: cfg.scan.desktop,
+        start_with_windows: cfg.startup.with_windows,
         extra_folders: cfg.scan.extra_folders.clone(),
         show_details: cfg.ui.show_details,
         show_preview: cfg.ui.show_preview,
@@ -7039,6 +7350,7 @@ unsafe fn open_settings(main_hwnd: HWND) {
         e_arke_path: ptr::null_mut(),
         update: UpdUi::Idle,
         update_cancel: None,
+        update_req: None,
     });
     let key_text = cfg.hotkey.key.clone();
     let max_text = cfg.search.max_results.to_string();
@@ -7373,6 +7685,9 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
             show_details: st.show_details,
             show_preview: st.show_preview,
         },
+        startup: StartupConfig {
+            with_windows: st.start_with_windows,
+        },
         agent: AgentConfig {
             enabled: st.agent_enabled,
         },
@@ -7382,6 +7697,10 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
     let short_facts = scan_shortcuts(&roots, st.start_menu, st.desktop);
     let new_urls = st.url_entries.clone();
     let repo = Repository::from_data_dir();
+    let old_startup = repo
+        .load()
+        .ok()
+        .map(|s| s.config.startup.with_windows);
     let old_hotkey = repo.load().ok().map(|s| s.config.hotkey);
     let main = st.main_hwnd;
     let app = APP_PTR as *mut App;
@@ -7395,6 +7714,14 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
             return Err(format!("热键未生效，设置未保存：{e}"));
         }
     }
+    if let Err(e) = sync_windows_autostart(st.start_with_windows) {
+        if has_app {
+            if let Some(old) = &old_hotkey {
+                let _ = apply_hotkey_runtime(main, &old.modifiers, &old.key);
+            }
+        }
+        return Err(format!("开机自启设置未生效，设置未保存：{e}"));
+    }
     if let Err(e) = repo.update(|state| {
         state.config = new_cfg;
         state.urls = new_urls;
@@ -7406,6 +7733,9 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
             if let Some(old) = &old_hotkey {
                 let _ = apply_hotkey_runtime(main, &old.modifiers, &old.key);
             }
+        }
+        if let Some(old) = old_startup {
+            let _ = sync_windows_autostart(old);
         }
         return Err(e);
     }
@@ -7927,7 +8257,7 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
     let s = dpi_scale(dpi);
     let swl = sw as f32 / s;
     st_section_label(hdc, dpi, "唤起与结果", 224.0, 92.0);
-    st_draw_card(hdc, dpi, st_logical_rect(224.0, 112.0, swl - 224.0 - ST_CONTENT_PAD, 104.0, dpi));
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 112.0, swl - 224.0 - ST_CONTENT_PAD, 152.0, dpi));
     st_row_text(hdc, dpi, 240.0, 122.0, 330.0, "全局热键", "任意窗口下唤起或隐藏 QuickLaunch；至少保留一个修饰键");
     for i in 0..4 {
         let r = st_mod_rect(i, dpi);
@@ -7974,9 +8304,12 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
         &mut unit,
         DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
     );
+    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 210.0);
+    st_row_text(hdc, dpi, 240.0, 220.0, 535.0, "开机自启", "登录 Windows 时自动在后台启动，常驻托盘等待热键");
+    st_switch(hdc, dpi, st_autostart_switch_rect(dpi), st.start_with_windows);
 
-    st_section_label(hdc, dpi, "扫描来源", 224.0, 232.0);
-    st_draw_card(hdc, dpi, st_logical_rect(224.0, 252.0, swl - 224.0 - ST_CONTENT_PAD, 186.0, dpi));
+    st_section_label(hdc, dpi, "扫描来源", 224.0, 280.0);
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 300.0, swl - 224.0 - ST_CONTENT_PAD, 186.0, dpi));
     st_check_tile(
         hdc,
         dpi,
@@ -7993,19 +8326,19 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
         "个人桌面与公共桌面快捷方式",
         st.desktop,
     );
-    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 310.0);
-    st_row_text(hdc, dpi, 240.0, 318.0, 390.0, "附加扫描目录", "同时扫描目录及其子目录中的 .lnk / .exe");
+    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 358.0);
+    st_row_text(hdc, dpi, 240.0, 366.0, 390.0, "附加扫描目录", "同时扫描目录及其子目录中的 .lnk / .exe");
     st_btn(hdc, dpi, st_folder_remove_rect(dpi), "移除选中", 0);
     st_btn(hdc, dpi, st_folder_add_rect(dpi), "添加目录", 0);
     let fl = st_folder_list_rect(sw, dpi);
     ui_stroke_round(hdc, fl, px(dpi, 10.0), BRUSH_BTN, PEN_CARD_BORDER);
 
-    st_section_label(hdc, dpi, "窗口与显示", 224.0, 456.0);
-    st_draw_card(hdc, dpi, st_logical_rect(224.0, 476.0, swl - 224.0 - ST_CONTENT_PAD, 252.0, dpi));
+    st_section_label(hdc, dpi, "窗口与显示", 224.0, 504.0);
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 524.0, swl - 224.0 - ST_CONTENT_PAD, 252.0, dpi));
     st_draw_glass_card(hdc, dpi, st_glass_none_rect(dpi), st.glass == GlassMode::None, false);
     st_draw_glass_card(hdc, dpi, st_glass_legacy_rect(dpi), st.glass == GlassMode::LegacyAcrylic, true);
-    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 576.0);
-    st_row_text(hdc, dpi, 240.0, 585.0, 392.0, "磨砂主题色", "自定义 #RRGGBBAA；前 6 位颜色，后 2 位透明度");
+    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 624.0);
+    st_row_text(hdc, dpi, 240.0, 633.0, 392.0, "磨砂主题色", "自定义 #RRGGBBAA；前 6 位颜色，后 2 位透明度");
     let tint_swatch = st_glass_tint_swatch_rect(dpi);
     let tint_argb = parse_glass_tint(&st.glass_tint)
         .or_else(|| parse_glass_tint(DEFAULT_GLASS_TINT))
@@ -8016,11 +8349,11 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
         DeleteObject(tint_brush as HGDIOBJ);
     }
     st_field_box(hdc, dpi, st_glass_tint_field_rect(dpi), st.focus_id == SET_GLASS_TINT_EDIT, 8.0);
-    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 630.0);
-    st_row_text(hdc, dpi, 240.0, 641.0, 535.0, "显示详情行", "每条结果显示路径、网址、标签与备注的第二行");
-    st_switch(hdc, dpi, st_details_switch_rect(dpi), st.show_details);
     st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 678.0);
-    st_row_text(hdc, dpi, 240.0, 689.0, 535.0, "显示右侧详情与预览", "应用/网址详情、文件信息、PNG 与文本只读预览");
+    st_row_text(hdc, dpi, 240.0, 689.0, 535.0, "显示详情行", "每条结果显示路径、网址、标签与备注的第二行");
+    st_switch(hdc, dpi, st_details_switch_rect(dpi), st.show_details);
+    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 726.0);
+    st_row_text(hdc, dpi, 240.0, 737.0, 535.0, "显示右侧详情与预览", "应用/网址详情、文件信息、PNG 与文本只读预览");
     st_switch(hdc, dpi, st_preview_switch_rect(dpi), st.show_preview);
 }
 
@@ -8470,13 +8803,18 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
                 None,
                 false,
             ),
-            UpdUi::Error { message, info } => (
+            UpdUi::Error { message, retry } => (
                 "更新未完成".to_string(),
                 COLOR_ERR,
                 updater::clip_notes(message, 160),
-                match info {
-                    Some(i) => format!("版本 v{} · 可重试，或使用「手动下载」", i.version),
-                    None => "可重试检查，或使用「手动下载」".to_string(),
+                match retry {
+                    UpdateRetry::Recheck => "可重试检查，或使用「手动下载」".to_string(),
+                    UpdateRetry::Download(i) => {
+                        format!("版本 v{} · 可重试下载，或使用「手动下载」", i.version)
+                    }
+                    UpdateRetry::Install(i) => {
+                        format!("版本 v{} · 暂存包已就绪，可重试安装", i.version)
+                    }
                 },
                 None,
                 Some("重试"),
@@ -8556,8 +8894,8 @@ unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, d
     RestoreDC(hdc, saved);
 }
 
-fn post_update_event(hwnd_val: isize, ev: UpdateEvent) {
-    let ptr = Box::into_raw(Box::new(ev));
+fn post_update_event(hwnd_val: isize, req: u64, kind: UpdateEventKind) {
+    let ptr = Box::into_raw(Box::new(UpdateEvent { req, kind }));
     let ok = unsafe { PostMessageW(hwnd_val as HWND, WM_APP_UPDATE, 1, ptr as isize) };
     if ok == 0 {
         // 窗口已销毁/消息投递失败：回收堆对象，避免泄漏。
@@ -8568,8 +8906,8 @@ fn post_update_event(hwnd_val: isize, ev: UpdateEvent) {
 }
 
 fn apply_update_event(st: &mut SettingsState, ev: UpdateEvent) {
-    match ev {
-        UpdateEvent::CheckDone(Ok(out)) => {
+    match ev.kind {
+        UpdateEventKind::CheckDone(Ok(out)) => {
             st.update = match out.info {
                 Some(info) => UpdUi::Available { info },
                 None => UpdUi::UpToDate {
@@ -8577,23 +8915,24 @@ fn apply_update_event(st: &mut SettingsState, ev: UpdateEvent) {
                 },
             };
         }
-        UpdateEvent::CheckDone(Err(e)) => {
+        UpdateEventKind::CheckDone(Err(e)) => {
             st.update = UpdUi::Error {
                 message: e,
-                info: None,
+                retry: UpdateRetry::Recheck,
             };
         }
-        UpdateEvent::Staged(Ok(info), _) => {
+        UpdateEventKind::Staged(Ok(info), _) => {
             st.update = UpdUi::Ready { info };
         }
-        UpdateEvent::Staged(Err(e), info) => {
+        UpdateEventKind::Staged(Err(e), info) => {
             st.update = UpdUi::Error {
                 message: e,
-                info: Some(info),
+                retry: UpdateRetry::Download(info),
             };
         }
     }
     st.update_cancel = None;
+    st.update_req = None;
 }
 
 /// 手动检查更新：后台线程拉清单，不占用 UI 线程。
@@ -8605,13 +8944,15 @@ unsafe fn settings_start_check_update(hwnd: HWND, st: &mut SettingsState) {
         return;
     }
     let cancel = Arc::new(AtomicBool::new(false));
+    let req = next_update_req();
     st.update_cancel = Some(cancel.clone());
+    st.update_req = Some(req);
     st.update = UpdUi::Checking;
     InvalidateRect(hwnd, ptr::null(), 0);
     let hwnd_val = hwnd as isize;
     std::thread::spawn(move || {
         let res = updater::check_for_update(&cancel);
-        post_update_event(hwnd_val, UpdateEvent::CheckDone(res));
+        post_update_event(hwnd_val, req, UpdateEventKind::CheckDone(res));
     });
 }
 
@@ -8627,7 +8968,9 @@ unsafe fn settings_start_download_update(hwnd: HWND, st: &mut SettingsState, inf
         return;
     }
     let cancel = Arc::new(AtomicBool::new(false));
+    let req = next_update_req();
     st.update_cancel = Some(cancel.clone());
+    st.update_req = Some(req);
     st.update = UpdUi::Downloading {
         info: info.clone(),
         done: 0,
@@ -8639,50 +8982,67 @@ unsafe fn settings_start_download_update(hwnd: HWND, st: &mut SettingsState, inf
     std::thread::spawn(move || {
         let info_for_event = info.clone();
         let res = updater::download_and_stage(&info, &app_dir, &cancel, &mut |done, total| {
-            let pct = if total > 0 {
-                (done.saturating_mul(100) / total).min(100) as isize
-            } else {
-                0
-            };
+            let total = if total > 0 { total } else { info.size };
+            let done = done.min(total);
             unsafe {
-                PostMessageW(hwnd_val as HWND, WM_APP_UPDATE, 0, pct);
+                PostMessageW(
+                    hwnd_val as HWND,
+                    WM_APP_UPDATE_PROGRESS,
+                    req as usize,
+                    done as isize,
+                );
             }
         });
-        let ev = match res {
-            Ok(_) => UpdateEvent::Staged(Ok(info_for_event.clone()), info_for_event),
-            Err(e) => UpdateEvent::Staged(Err(e), info_for_event),
+        let kind = match res {
+            Ok(_) => UpdateEventKind::Staged(Ok(info_for_event.clone()), info_for_event),
+            Err(e) => UpdateEventKind::Staged(Err(e), info_for_event),
         };
-        post_update_event(hwnd_val, ev);
+        post_update_event(hwnd_val, req, kind);
     });
 }
 
 /// 用户确认安装：复制当前 exe 为隐藏助手并启动，随后退出当前进程让助手替换文件并重启。
 unsafe fn settings_install_update(hwnd: HWND, st: &mut SettingsState) {
-    let UpdUi::Ready { info } = st.update.clone() else {
-        return;
+    let info = match st.update.clone() {
+        UpdUi::Ready { info } => info,
+        UpdUi::Error {
+            retry: UpdateRetry::Install(info),
+            ..
+        } => info,
+        _ => return,
     };
-    let fail = |st: &mut SettingsState, msg: String| {
-        st.update = UpdUi::Error {
-            message: msg,
-            info: Some(info.clone()),
-        };
+    let fail = |st: &mut SettingsState, msg: String, retry: UpdateRetry| {
+        st.update = UpdUi::Error { message: msg, retry };
         st.update_cancel = None;
+        st.update_req = None;
         InvalidateRect(hwnd, ptr::null(), 0);
     };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
-            fail(st, format!("读取当前程序路径失败：{e}"));
+            fail(
+                st,
+                format!("读取当前程序路径失败：{e}"),
+                UpdateRetry::Install(info.clone()),
+            );
             return;
         }
     };
     let Some(app_dir) = exe.parent().map(Path::to_path_buf) else {
-        fail(st, "读取当前程序目录失败".to_string());
+        fail(
+            st,
+            "读取当前程序目录失败".to_string(),
+            UpdateRetry::Install(info.clone()),
+        );
         return;
     };
     let staged = updater::staged_exe_path(&app_dir);
     if !staged.is_file() {
-        fail(st, "暂存的更新程序不存在，请重新下载".to_string());
+        fail(
+            st,
+            "暂存的更新程序不存在，请重新下载".to_string(),
+            UpdateRetry::Download(info.clone()),
+        );
         return;
     }
     let pid = std::process::id();
@@ -8690,16 +9050,17 @@ unsafe fn settings_install_update(hwnd: HWND, st: &mut SettingsState) {
     let helper = match updater::prepare_apply_helper(&app_dir, pid) {
         Ok(p) => p,
         Err(e) => {
-            fail(st, e);
+            fail(st, e, UpdateRetry::Install(info.clone()));
             return;
         }
     };
     if let Err(e) = updater::spawn_apply_helper(&helper, pid, &exe, &staged, &token) {
-        fail(st, e);
+        fail(st, e, UpdateRetry::Install(info.clone()));
         return;
     }
     st.update = UpdUi::Installing { info };
     st.update_cancel = None;
+    st.update_req = None;
     InvalidateRect(hwnd, ptr::null(), 0);
     UpdateWindow(hwnd);
     // 交给主窗口走正常销毁路径（销毁设置窗、移除托盘、退出消息循环）；
@@ -8860,11 +9221,14 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                         SetFocus((*st).e_max);
                         return 0;
                     }
-                    if hitp(&st_logical_rect(646.0, 585.0, 210.0, 32.0, dpi)) {
+                    if hitp(&st_logical_rect(646.0, 633.0, 210.0, 32.0, dpi)) {
                         SetFocus((*st).e_glass_tint);
                         return 0;
                     }
-                    if hitp(&st_check_start_rect(dpi)) {
+                    if hitp(&st_expand(st_autostart_switch_rect(dpi), dpi, 4.0, 9.0)) {
+                        (*st).start_with_windows = !(*st).start_with_windows;
+                        settings_mark_dirty(hwnd, &mut *st);
+                    } else if hitp(&st_check_start_rect(dpi)) {
                         (*st).start_menu = !(*st).start_menu;
                         settings_mark_dirty(hwnd, &mut *st);
                     } else if hitp(&st_check_desktop_rect(dpi)) {
@@ -9047,11 +9411,16 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                             UpdUi::Ready { .. } => {
                                 settings_install_update(hwnd, &mut *st);
                             }
-                            UpdUi::Error { info, .. } => match info {
-                                Some(info) => {
+                            UpdUi::Error { retry, .. } => match retry {
+                                UpdateRetry::Download(info) => {
                                     settings_start_download_update(hwnd, &mut *st, info);
                                 }
-                                None => settings_start_check_update(hwnd, &mut *st),
+                                UpdateRetry::Install(_) => {
+                                    settings_install_update(hwnd, &mut *st);
+                                }
+                                UpdateRetry::Recheck => {
+                                    settings_start_check_update(hwnd, &mut *st);
+                                }
                             },
                             _ => {}
                         }
@@ -9067,10 +9436,13 @@ unsafe extern "system" fn settings_wnd_proc_inner(
             let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
             if !st.is_null() {
                 // 未保存就关闭（取消/右上角 ×）：把预览过的窗口模糊效果与主题色回滚到已保存方案
-                let stv = &*st;
+                let stv = &mut *st;
                 if let Some(c) = &stv.update_cancel {
                     c.store(true, Ordering::Relaxed);
                 }
+                stv.update_cancel = None;
+                stv.update_req = None;
+                let stv = &*st;
                 if stv.glass != stv.saved_glass || stv.glass_tint != stv.saved_glass_tint {
                     apply_glass_mode(hwnd, GlassMode::None, 0);
                     let app = APP_PTR as *mut App;
@@ -9271,21 +9643,29 @@ unsafe extern "system" fn settings_wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_UPDATE => {
+            let raw = lparam as *mut UpdateEvent;
+            if raw.is_null() {
+                return 0;
+            }
+            // 无论代际是否匹配都先接管并释放堆对象，避免旧事件泄漏。
+            let ev = *Box::from_raw(raw);
             let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
-            if !st.is_null() {
-                if wparam == 0 {
-                    // 下载进度：lparam 为 0..100 百分比。
-                    let pct = (lparam as i64).clamp(0, 100) as u64;
-                    if let UpdUi::Downloading { info, done, total } = &mut (*st).update {
-                        let t = if *total > 0 { *total } else { info.size };
-                        *total = t;
-                        *done = t.saturating_mul(pct) / 100;
-                    }
-                } else if wparam == 1 && lparam != 0 {
-                    let ev = *Box::from_raw(lparam as *mut UpdateEvent);
-                    apply_update_event(&mut *st, ev);
+            if st.is_null() || (*st).update_req != Some(ev.req) {
+                return 0;
+            }
+            apply_update_event(&mut *st, ev);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_APP_UPDATE_PROGRESS => {
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() && (*st).update_req == Some(wparam as u64) {
+                if let UpdUi::Downloading { info, done, total } = &mut (*st).update {
+                    let t = if *total > 0 { *total } else { info.size };
+                    *total = t;
+                    *done = (lparam.max(0) as u64).min(t);
+                    InvalidateRect(hwnd, ptr::null(), 0);
                 }
-                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
@@ -9447,8 +9827,9 @@ unsafe fn ui_alpha_text<F: FnOnce(HDC)>(
         prcExclude: ptr::null(),
         pBlendFunction: &blend as *const BLENDFUNCTION,
     };
+    let target_hdc = if FRAME_CURRENT.is_null() { hdc } else { FRAME_TARGET_HDC };
     let mut mem: HDC = ptr::null_mut();
-    let hpb = BeginBufferedPaint(hdc, &bounds, BPBF_TOPDOWNDIB, &params, &mut mem);
+    let hpb = BeginBufferedPaint(target_hdc, &bounds, BPBF_TOPDOWNDIB, &params, &mut mem);
     if hpb == 0 || mem.is_null() {
         return false;
     }
@@ -9490,8 +9871,13 @@ unsafe fn ui_alpha_text<F: FnOnce(HDC)>(
             }
         }
     }
-    let result = EndBufferedPaint(hpb, 1);
-    bits_ok && result >= 0
+    if !FRAME_CURRENT.is_null() {
+        let ok = bits_ok && frame_blend_premul(bounds, pixels, stride);
+        let _ = EndBufferedPaint(hpb, 0);
+        ok
+    } else {
+        bits_ok && EndBufferedPaint(hpb, 1) >= 0
+    }
 }
 
 /// 不透明图层：先在透明 32 位缓冲里用普通 GDI 画完整内容，再按圆角矩形/已绘制像素设置 alpha=255。
@@ -9511,8 +9897,9 @@ unsafe fn ui_opaque_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, radius: i32, d
         prcExclude: ptr::null(),
         pBlendFunction: &blend as *const BLENDFUNCTION,
     };
+    let target_hdc = if FRAME_CURRENT.is_null() { hdc } else { FRAME_TARGET_HDC };
     let mut mem: HDC = ptr::null_mut();
-    let hpb = BeginBufferedPaint(hdc, &bounds, BPBF_TOPDOWNDIB, &params, &mut mem);
+    let hpb = BeginBufferedPaint(target_hdc, &bounds, BPBF_TOPDOWNDIB, &params, &mut mem);
     if hpb == 0 || mem.is_null() {
         draw(hdc);
         return;
@@ -9525,7 +9912,8 @@ unsafe fn ui_opaque_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, radius: i32, d
 
     let mut pixels: *mut RGBQUAD = ptr::null_mut();
     let mut stride: i32 = 0;
-    if GetBufferedPaintBits(hpb, &mut pixels, &mut stride) >= 0 && !pixels.is_null() {
+    let bits_ok = GetBufferedPaintBits(hpb, &mut pixels, &mut stride) >= 0 && !pixels.is_null();
+    if bits_ok {
         let w = bounds.right - bounds.left;
         let h = bounds.bottom - bounds.top;
         // 与 `ui_round_rect_direct` 的 GDI RoundRect 完全相同的圆角区域：
@@ -9566,7 +9954,12 @@ unsafe fn ui_opaque_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, radius: i32, d
             DeleteObject(rgn as HGDIOBJ);
         }
     }
-    let _ = EndBufferedPaint(hpb, 1);
+    if !FRAME_CURRENT.is_null() {
+        let _ = frame_blend_premul(bounds, pixels, stride);
+        let _ = EndBufferedPaint(hpb, 0);
+    } else {
+        let _ = EndBufferedPaint(hpb, 1);
+    }
 }
 
 /// 透明背景上的任意不透明图形（分隔线、放大镜、箭头等）：按已绘制的非黑像素写 alpha=255。
@@ -9585,8 +9978,9 @@ unsafe fn ui_opaque_mask_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, draw: F) 
         prcExclude: ptr::null(),
         pBlendFunction: &blend as *const BLENDFUNCTION,
     };
+    let target_hdc = if FRAME_CURRENT.is_null() { hdc } else { FRAME_TARGET_HDC };
     let mut mem: HDC = ptr::null_mut();
-    let hpb = BeginBufferedPaint(hdc, &bounds, BPBF_TOPDOWNDIB, &params, &mut mem);
+    let hpb = BeginBufferedPaint(target_hdc, &bounds, BPBF_TOPDOWNDIB, &params, &mut mem);
     if hpb == 0 || mem.is_null() {
         draw(hdc);
         return;
@@ -9599,7 +9993,8 @@ unsafe fn ui_opaque_mask_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, draw: F) 
 
     let mut pixels: *mut RGBQUAD = ptr::null_mut();
     let mut stride: i32 = 0;
-    if GetBufferedPaintBits(hpb, &mut pixels, &mut stride) >= 0 && !pixels.is_null() {
+    let bits_ok = GetBufferedPaintBits(hpb, &mut pixels, &mut stride) >= 0 && !pixels.is_null();
+    if bits_ok {
         let w = (bounds.right - bounds.left) as usize;
         let h = (bounds.bottom - bounds.top) as usize;
         for y in 0..h {
@@ -9614,7 +10009,14 @@ unsafe fn ui_opaque_mask_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, draw: F) 
             }
         }
     }
-    let _ = EndBufferedPaint(hpb, 1);
+    if !FRAME_CURRENT.is_null() {
+        if bits_ok {
+            let _ = frame_blend_premul(bounds, pixels, stride);
+        }
+        let _ = EndBufferedPaint(hpb, 0);
+    } else {
+        let _ = EndBufferedPaint(hpb, 1);
+    }
 }
 
 unsafe fn ui_fill_rect(hdc: HDC, rc: RECT, brush: isize) {
@@ -9765,6 +10167,34 @@ unsafe fn paint_icon_tile(hdc: HDC, tile: RECT, icon: isize, dpi: u32, icon_logi
             DrawIconEx(mem, x, y, icon as HICON, sz, sz, 0, ptr::null_mut(), DI_NORMAL);
         }
     });
+}
+
+/// 把主窗口一帧内容画到给定 DC（离屏面或回退的窗口 DC）。
+unsafe fn paint_main_client(hdc: HDC, a: &App, w: i32, h: i32, dpi: u32, dirty: &RECT) {
+    let l = MainLayout::compute(a, w, h, dpi);
+    if rect_overlaps(dirty, &l.topbar) {
+        paint_topbar(hdc, a, w, h, dpi, &l);
+    }
+    if rect_overlaps(dirty, &l.list_meta) {
+        paint_list_meta(hdc, a, dpi, &l);
+    }
+    if rect_overlaps(dirty, &l.list) {
+        paint_results_list(hdc, a, w, h, dpi, &l);
+    }
+    if let Some(pr) = l.preview {
+        let hit = RECT {
+            left: l.splitter.left,
+            top: px(dpi, TOPBAR_H),
+            right: w,
+            bottom: l.footer.top,
+        };
+        if rect_overlaps(dirty, &hit) && pr.right > pr.left {
+            paint_preview_panel(hdc, a, w, h, dpi, &l);
+        }
+    }
+    if rect_overlaps(dirty, &l.footer) {
+        paint_footer(hdc, a, w, h, dpi, &l);
+    }
 }
 
 /// 顶栏：底部细分隔线、搜索图标与分段模式切换（应用与网址 / 本地文件）。
@@ -11177,47 +11607,51 @@ unsafe extern "system" fn wnd_proc_inner(
                 return 0;
             }
             let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
-            let dpi = if app.is_null() { 96 } else { (*app).dpi };
-            let mut rc: RECT = zeroed();
-            GetClientRect(hwnd, &mut rc);
-            let dirty = ps.rcPaint;
-            let alpha_mode = MAIN_ALPHA_GLASS.load(Ordering::SeqCst);
-            // 逐像素 alpha 模式下先清成 ARGB=0 的全透明黑（纯黑 FillRect 会把 4 字节都写 0），
-            // 透明处直接露出 SWCA 亚克力；非 alpha 模式仍铺不透明深色背景。
-            FillRect(
-                hdc,
-                &dirty,
-                if alpha_mode { GetStockObject(4) as HBRUSH } else { BRUSH_BG as HBRUSH },
-            );
             if app.is_null() {
                 EndPaint(hwnd, &ps);
                 return 0;
             }
-            let _alpha_paint = AlphaPaintScope::enter(alpha_mode);
-            let a = &*app;
-            let l = MainLayout::compute(a, rc.right, rc.bottom, dpi);
-            if rect_overlaps(&dirty, &l.topbar) {
-                paint_topbar(hdc, a, rc.right, rc.bottom, dpi, &l);
-            }
-            if rect_overlaps(&dirty, &l.list_meta) {
-                paint_list_meta(hdc, a, dpi, &l);
-            }
-            if rect_overlaps(&dirty, &l.list) {
-                paint_results_list(hdc, a, rc.right, rc.bottom, dpi, &l);
-            }
-            if let Some(pr) = l.preview {
-                let hit = RECT {
-                    left: l.splitter.left,
-                    top: px(dpi, TOPBAR_H),
-                    right: rc.right,
-                    bottom: l.footer.top,
-                };
-                if rect_overlaps(&dirty, &hit) && pr.right > pr.left {
-                    paint_preview_panel(hdc, a, rc.right, rc.bottom, dpi, &l);
+            let dpi = (*app).dpi;
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let dirty = ps.rcPaint;
+            let alpha_mode = MAIN_ALPHA_GLASS.load(Ordering::SeqCst);
+            let clear_brush = if alpha_mode {
+                GetStockObject(4) as HBRUSH
+            } else {
+                BRUSH_BG as HBRUSH
+            };
+            // 整帧先在离屏面画完，再对窗口表面只做一次 BitBlt：
+            // 避免“先清空、再逐层 EndBufferedPaint 提交”把中间态暴露给 DWM 产生闪烁。
+            let main_frame = ptr::addr_of_mut!(FRAME_MAIN);
+            if let Some((frame_scope, frame_dc)) =
+                FrameScope::enter(main_frame, hdc, rc.right - rc.left, rc.bottom - rc.top)
+            {
+                FillRect(frame_dc, &rc, clear_brush);
+                {
+                    let _alpha_paint = AlphaPaintScope::enter(alpha_mode);
+                    paint_main_client(
+                        frame_dc,
+                        &*app,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        dpi,
+                        &dirty,
+                    );
                 }
-            }
-            if rect_overlaps(&dirty, &l.footer) {
-                paint_footer(hdc, a, rc.right, rc.bottom, dpi, &l);
+                frame_commit(main_frame, hdc, &dirty);
+                drop(frame_scope);
+            } else {
+                FillRect(hdc, &dirty, clear_brush);
+                let _alpha_paint = AlphaPaintScope::enter(alpha_mode);
+                paint_main_client(
+                    hdc,
+                    &*app,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    dpi,
+                    &dirty,
+                );
             }
             EndPaint(hwnd, &ps);
             0
@@ -11801,6 +12235,8 @@ unsafe extern "system" fn wnd_proc_inner(
                 a.icons.clear();
                 a.icon_store.clear();
             }
+            frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_MAIN));
+            frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_EDIT));
             APP_PTR = 0;
             PostQuitMessage(0);
             0
@@ -11810,9 +12246,17 @@ unsafe extern "system" fn wnd_proc_inner(
 }
 
 /// 注册 Win+Alt+Space 全局热键并进入阻塞消息循环。
-pub fn run(app: App, modifiers: &[String], key: &str) -> Result<(), String> {
+pub fn run(
+    app: App,
+    modifiers: &[String],
+    key: &str,
+    start_with_windows: bool,
+    update_ready_token: Option<&str>,
+) -> Result<(), String> {
     let _com = unsafe { ComApartment::init_sta() };
     unsafe {
+        // 启动时按配置同步 HKCU Run 启动项：路径跟随即版本 exe，关闭时移除本程序的 value。
+        let _ = sync_windows_autostart(start_with_windows);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // 主窗口文字/图元通过 BufferedPaint 合成到逐像素 alpha 表面；每线程初始化一次。
         BufferedPaintInit();
@@ -11960,6 +12404,10 @@ pub fn run(app: App, modifiers: &[String], key: &str) -> Result<(), String> {
     if let Err(hotkey_err) = register_hotkey(hwnd, modifiers, key) {
         install_keyboard_hook(modifiers, key)
             .map_err(|hook_err| format!("{hotkey_err}；低层键盘钩子后备失败：{hook_err}"))?;
+    }
+    // 主窗口与热键均已就绪后才向更新助手确认启动成功，初始化失败则让助手自动回滚。
+    if let Some(token) = update_ready_token {
+        crate::updater::write_ready_marker(token)?;
     }
 
     // 启动后窗口默认隐藏：先裁剪一次工作集，让托盘待机占用从启动阶段就保持低位。
@@ -12128,6 +12576,15 @@ mod tests {
         assert_eq!(
             shortcut_dedupe_key(exe, ""),
             shortcut_dedupe_key(&exe.to_lowercase(), "  ")
+        );
+    }
+
+    #[test]
+    fn autostart_command_quotes_exe_path() {
+        let exe = Path::new(r"C:\Program Files\Quick Launch\quicklaunch.exe");
+        assert_eq!(
+            autostart_command(exe),
+            "\"C:\\Program Files\\Quick Launch\\quicklaunch.exe\""
         );
     }
 

@@ -47,7 +47,7 @@ cargo build --release
 # 产物：target\release\quicklaunch.exe
 ```
 
-当前测试数：58（`cargo test --release`）。已知 `cargo build --release` 有编译告警，作为技术债记录，暂不作为门禁失败条件。
+当前测试数：62（`cargo test --release`）。已知 `cargo build --release` 有编译告警，作为技术债记录，暂不作为门禁失败条件。
 
 ## Windows 发布/部署步骤（手动覆盖）
 
@@ -99,14 +99,15 @@ target\release\quicklaunch.exe --check-update
 ```
 
 - 应用内路径：设置 →「关于与更新」→「检查更新」→「下载并安装」→「立即重启并更新」。下载、SHA-256 校验和解压都在后台线程完成；UI 线程零网络 I/O。
-- 替换过程：复制当前 exe 为 `update/apply-<pid>.exe`（`CREATE_NO_WINDOW`），旧进程退出后备份为 `update/quicklaunch.exe.old`、同盘原子替换、启动新版并用 `--update-ready <token>` 握手；握手失败自动回滚并重启旧版。结果写入 `update/apply.log`。
+- 替换过程：复制当前 exe 为 `update/apply-<pid>.exe`（`CREATE_NO_WINDOW`），旧进程退出后备份为 `update/quicklaunch.exe.old`、同盘原子替换、启动新版并用 `--update-ready <token>` 握手；新版在主窗口与热键初始化成功后写入就绪标记（等待上限 60 秒），失败自动回滚并重启旧版。结果写入 `update/apply.log`。
 - 兼容性：只替换 `quicklaunch.exe`，不触碰 `state.json`、`icons/` 与配置；程序目录不可写时设置页给出明确错误与「手动下载」。
 - 已知注意：`raw.githubusercontent.com` 有约 5 分钟 CDN 缓存（清单附带时间戳尽量绕开）；PowerShell 脚本如需在 Windows PowerShell 5.1 运行须保存 UTF-8 BOM；隐藏子进程用 `CREATE_NO_WINDOW`，不要用 `DETACHED_PROCESS`。
 
 ## 发布检查清单
 
 - [ ] 设置窗口版本号与 `Cargo.toml` 一致
-- [ ] `cargo test --release` 全部通过（当前 58 项）
+- [ ] 开机自启：默认开启时 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `QuickLaunch` 指向当前 exe，关闭后移除
+- [ ] `cargo test --release` 全部通过（当前 62 项）
 - [ ] 本地门禁 `pwsh tools/check-local.ps1` 通过
 - [ ] 在线更新：zip 已上传 Release，`latest.json` 已推送，`--check-update` 返回预期退出码
 - [ ] 真实升级验证：升级后版本号正确、`state.json`/`icons/` 哈希不变、`update/apply.log` 记录成功

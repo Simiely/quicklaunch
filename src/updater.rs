@@ -72,8 +72,6 @@ struct RawManifest {
     date: String,
     #[serde(default)]
     platforms: BTreeMap<String, RawAsset>,
-    #[serde(default)]
-    assets: Vec<RawAsset>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -168,10 +166,11 @@ pub fn parse_manifest(raw: &str) -> Result<UpdateInfo, String> {
         .collect::<Vec<_>>()
         .join(".");
 
+    // schema 2 必须按平台精确匹配，fail-closed：不再无校验回退到 assets.first()，
+    // 避免清单里只有其它平台资产时误当成 Windows x64 更新包。
     let asset = data
         .platforms
         .get(PLATFORM)
-        .or_else(|| data.assets.first())
         .ok_or_else(|| format!("更新清单里没有 {PLATFORM} 的下载地址"))?;
 
     let raw_url = if !asset.url.trim().is_empty() {
@@ -250,7 +249,8 @@ pub fn format_pub_date(s: &str) -> String {
         return "—".to_string();
     }
     if t.is_ascii() && t.len() >= 16 && t.as_bytes().get(10) == Some(&b'T') {
-        format!("{} {}", &t[..10], &t[11..16])
+        // 清单时间戳为 UTC；显示时明确标注，避免把 10:20Z 误读成北京时间 10:20。
+        format!("{} {} UTC", &t[..10], &t[11..16])
     } else {
         t.to_string()
     }
@@ -964,6 +964,40 @@ fn rename_with_retry(from: &Path, to: &Path, attempts: u32) -> std::io::Result<(
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
+/// 替换后任一失败分支统一回滚：恢复 quicklaunch.exe.old 到目标路径，并重新启动旧版。
+/// 只要旧版已备份，就必须走这里，避免出现“旧版恢复了但程序没启动”的半回滚状态。
+fn rollback_restore_and_restart(
+    upd: &Path,
+    target: &Path,
+    backup: &Path,
+    app_dir: &Path,
+) -> Result<(), String> {
+    let _ = fs::remove_file(target);
+    rename_with_retry(backup, target, 40)
+        .map_err(|e| format!("回滚旧程序失败：{e}；请手动下载覆盖"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(target);
+        cmd.current_dir(app_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        match cmd.spawn() {
+            Ok(_) => log_apply(upd, "已恢复旧版本并重新启动"),
+            Err(e) => log_apply(upd, &format!("已恢复旧版本，但重新启动失败：{e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (upd, app_dir);
+    }
+    Ok(())
+}
+
 fn apply_update_inner(
     old_pid: u32,
     target: &Path,
@@ -990,8 +1024,10 @@ fn apply_update_inner(
     rename_with_retry(target, &backup, 40)
         .map_err(|e| format!("备份旧程序失败：{e}"))?;
     if let Err(e) = rename_with_retry(staged, target, 40) {
-        let _ = rename_with_retry(&backup, target, 20);
-        return Err(format!("替换主程序失败，已回滚旧版本：{e}"));
+        return match rollback_restore_and_restart(upd, target, &backup, app_dir) {
+            Ok(()) => Err(format!("替换主程序失败，已回滚旧版本并重启：{e}")),
+            Err(rb) => Err(format!("替换主程序失败：{e}；{rb}")),
+        };
     }
     log_apply(upd, "启动新版本并等待就绪握手");
 
@@ -1011,9 +1047,10 @@ fn apply_update_inner(
         match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let _ = fs::remove_file(target);
-                let _ = rename_with_retry(&backup, target, 20);
-                return Err(format!("启动新版本失败，已回滚旧版本：{e}"));
+                return match rollback_restore_and_restart(upd, target, &backup, app_dir) {
+                    Ok(()) => Err(format!("启动新版本失败，已回滚旧版本并重启：{e}")),
+                    Err(rb) => Err(format!("启动新版本失败：{e}；{rb}")),
+                };
             }
         }
     };
@@ -1023,7 +1060,9 @@ fn apply_update_inner(
         return Err("当前平台不支持在线更新".to_string());
     };
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // 新版本要完成配置/状态加载、主窗口创建与热键注册后才写握手；放宽等待以覆盖
+    // 首次全量扫描快捷方式等冷启动耗时，避免误回滚正在正常启动的新版。
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut ready_ok = false;
     while Instant::now() < deadline {
         if ready.exists() {
@@ -1055,33 +1094,22 @@ fn apply_update_inner(
     // 握手失败：结束刚启动的新版，恢复旧 exe，并重新拉起旧版。
     let _ = child.kill();
     let _ = child.wait();
-    log_apply(upd, "新版本未在 20 秒内就绪，开始回滚");
-    let _ = fs::remove_file(target);
-    let restored = rename_with_retry(&backup, target, 40);
-    if restored.is_err() {
-        return Err("新版本未就绪，且回滚旧程序失败；请手动下载覆盖".to_string());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = Command::new(target);
-        cmd.current_dir(app_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.spawn();
-    }
-    Err("新版本启动后未就绪，已自动回滚到旧版本".to_string())
+    log_apply(upd, "新版本未在 60 秒内就绪，开始回滚");
+    rollback_restore_and_restart(upd, target, &backup, app_dir)?;
+    Err("新版本启动后未就绪，已自动回滚并重启旧版本".to_string())
 }
 
 // ============================================================
 // 五、启动清理与 CLI
 // ============================================================
 
-/// 正常启动时清理上次更新留下的暂存目录、残包、备份与助手（正在运行的助手删不掉则跳过）。
+/// 启动清理时需要删除的更新临时文件：助手副本、旧版启动握手标记（含未完成 tmp）。
+fn is_stale_update_file(name: &str) -> bool {
+    (name.starts_with("apply-") && name.ends_with(".exe"))
+        || (name.starts_with("ready-") && (name.ends_with(".txt") || name.ends_with(".tmp")))
+}
+
+/// 正常启动时清理上次更新留下的暂存目录、残包、备份、助手与握手文件（正在运行的助手删不掉则跳过）。
 pub fn cleanup_update_artifacts() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -1099,7 +1127,7 @@ pub fn cleanup_update_artifacts() {
     if let Ok(entries) = fs::read_dir(&upd) {
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with("apply-") && name.ends_with(".exe") {
+            if is_stale_update_file(&name) {
                 let _ = fs::remove_file(ent.path());
             }
         }
@@ -1211,7 +1239,7 @@ mod tests {
         assert_eq!(info.sha256, "a".repeat(64));
         assert_eq!(info.urls.len(), 2);
         assert!(info.urls[1].starts_with("https://ghproxy.net/"));
-        assert_eq!(format_pub_date(&info.pub_date), "2026-12-30 12:00");
+        assert_eq!(format_pub_date(&info.pub_date), "2026-12-30 12:00 UTC");
         assert_eq!(human_size(2_400_000), "2.3 MB");
     }
 
@@ -1222,13 +1250,27 @@ mod tests {
         assert!(parse_manifest(&valid_manifest().replace("https://github.com/", "http://github.com/")).is_err());
         assert!(parse_manifest(&valid_manifest().replace("\"sha256\": \"aaaa", "\"sha256\": \"zzzz")).is_err());
         assert!(parse_manifest(&valid_manifest().replace("\"size\": 2400000", "\"size\": 0")).is_err());
-        assert!(parse_manifest(&valid_manifest().replace("quicklaunch", "other")).is_err());
+        assert!(parse_manifest(&valid_manifest().replace("\"quicklaunch\"", "\"other\"")).is_err());
+        // schema 2 不再回退到 assets.first()：只有其它平台资产时必须拒绝。
+        let wrong_platform = valid_manifest().replace("\"windows-x86_64\"", "\"macos-arm64\"");
+        assert!(parse_manifest(&wrong_platform).is_err());
     }
 
     #[test]
     fn clip_notes_respects_char_boundary() {
         assert_eq!(clip_notes("一二三四五", 3), "一二三…");
         assert_eq!(clip_notes("abc", 5), "abc");
+    }
+
+    #[test]
+    fn cleanup_matches_only_owned_temp_files() {
+        assert!(is_stale_update_file("apply-1234.exe"));
+        assert!(is_stale_update_file("ready-abc123.txt"));
+        assert!(is_stale_update_file("ready-abc123.tmp"));
+        assert!(!is_stale_update_file("apply.log"));
+        assert!(!is_stale_update_file("quicklaunch.exe.old"));
+        assert!(!is_stale_update_file("ready-note.md"));
+        assert!(!is_stale_update_file("user-state.json"));
     }
 
     #[test]
@@ -1288,6 +1330,27 @@ mod tests {
         write_test_zip(&small, &[("quicklaunch.exe", b"tiny")]);
         assert!(extract_single_exe(&small, &exe).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_restores_old_exe_and_removes_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "ql-rollback-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("quicklaunch.exe");
+        let backup = dir.join("quicklaunch.exe.old");
+        fs::write(&target, b"broken-new").unwrap();
+        fs::write(&backup, b"good-old").unwrap();
+        rollback_restore_and_restart(&dir, &target, &backup, &dir).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"good-old");
+        assert!(!backup.exists(), "回滚后旧备份应已移回目标路径");
+        let log = fs::read_to_string(dir.join("apply.log")).unwrap_or_default();
+        assert!(log.contains("已恢复旧版本"), "回滚应写入 apply.log：{log}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

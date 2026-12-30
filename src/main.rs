@@ -63,21 +63,16 @@ fn run_main() -> Result<(), String> {
     if args.get(1).map(String::as_str) == Some("--apply-update") {
         return updater::run_apply_helper_cli(&args);
     }
-    // 新版首次启动握手：尽量早写就绪标记，帮助更新助手确认替换成功；随后正常启动。
-    let mut update_ready_start = false;
-    if let Some(pos) = args.iter().position(|a| a == "--update-ready") {
-        if let Some(token) = args.get(pos + 1) {
-            let _ = updater::write_ready_marker(token);
-            update_ready_start = true;
-        }
-    }
+    // 新版启动握手：读取 token，真正写就绪标记要等主窗口与热键初始化成功之后；
+    // 仅“进程能启动”不算就绪，避免新版本初始化失败后仍被助手误判成功并删除备份。
+    let update_ready_token = args
+        .iter()
+        .position(|a| a == "--update-ready")
+        .and_then(|pos| args.get(pos + 1))
+        .cloned();
     if args.get(1).map(String::as_str) == Some("--check-update") {
         std::process::exit(updater::cli_check_update());
     }
-    if !update_ready_start {
-        updater::cleanup_update_artifacts();
-    }
-
     // `quicklaunch mcp` 进入标准 MCP stdio 服务；其余参数走启动器本体。
     if args.get(1).map(String::as_str) == Some("mcp") {
         return mcp::serve();
@@ -105,6 +100,11 @@ fn run_main() -> Result<(), String> {
                 return Ok(());
             }
         }
+    }
+    // 只有真正接管的单实例才清理上次更新的残留；重复启动/`--update-ready` 新版不得
+    // 删除另一实例正在使用的暂存包、备份或就绪标记。
+    if update_ready_token.is_none() {
+        updater::cleanup_update_artifacts();
     }
 
     let dir = config::data_dir();
@@ -144,6 +144,8 @@ fn run_main() -> Result<(), String> {
             cfg.ui.show_details,
             cfg.ui.show_preview,
             cfg.appearance.glass,
+            cfg.startup.with_windows,
+            update_ready_token.as_deref(),
         );
     }
 

@@ -25,7 +25,15 @@
 
 - [QuickLaunch 架构说明](./docs/architecture.md) — QuickLaunch 的模块分层、检索与持久化数据流、Win32 隔离和约束边界。
 
+## Reports
+
+- [在线更新能力清单](./docs/walkthrough/capabilities.md) — 按场景走查方法 v3 盘点 QuickLaunch 手动在线更新的真实入口、状态机、边界与清理能力。
+- [在线更新场景走查报告（v0.3.1）](./docs/walkthrough/report.md) — 按 scenario-walkthrough v3 对 QuickLaunch 在线更新 21 条链路走查的结论、缺陷、修复与残余风险。
+- [在线更新场景素材与覆盖矩阵](./docs/walkthrough/scenarios.md) — 基于真实能力清单生成的 21 条在线更新操作链素材（L1–L9）及模块覆盖矩阵。
+
 ## Pitfalls
 
 - [在文件夹中显示：/select, 必须与路径分开传参](./docs/pitfalls/explorer-reveal-select-arg.md) — Rust Command 把 /select,"path" 作为单个参数传给 explorer 时会被二次转义，导致打开桌面或文档目录。
+- [启动清理：更新残留只能在单实例接管之后清理](./docs/pitfalls/update-cleanup-before-single-instance.md) — 第二实例在单实例互斥体之前清理 update 目录，会删除正在运行实例的暂存下载与已下载更新包。
+- [更新握手：必须等主窗口与热键就绪后再写就绪标记](./docs/pitfalls/update-handshake-before-ready.md) — 新版启动即写 --update-ready 标记会让助手误判成功并删除旧版备份，初始化失败时无法回滚。
 - [列表点选：更新选中状态后必须重绘列表区域](./docs/pitfalls/list-click-redraw.md) — 鼠标点击结果行后选中框停在旧位置，是因为 select_list_row 未让列表区域失效重绘。

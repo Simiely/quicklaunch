@@ -30,6 +30,8 @@ pub fn run(
     show_details: bool,
     show_preview: bool,
     glass: GlassMode,
+    start_with_windows: bool,
+    update_ready_token: Option<&str>,
 ) -> Result<(), String> {
     // 本地管理网页随主进程启动；端口冲突时自动顺延，失败不影响启动器本体。
     let _ = crate::web::ensure_started();
@@ -91,7 +93,7 @@ pub fn run(
         preview_content: win::PreviewContent::None,
         copy_feedback_until: None,
     };
-    win::run(app, modifiers, key)
+    win::run(app, modifiers, key, start_with_windows, update_ready_token)
 }
 
 #[cfg(not(windows))]

@@ -26,6 +26,9 @@ related: []
 
 - [架构说明](architecture.md) — 模块边界、数据流与持久化
 - [发布与验证](release.md) — 构建、测试、本地门禁与部署步骤
+- [在线更新能力清单](walkthrough/capabilities.md) — 真实入口、状态机与校验边界
+- [在线更新场景素材](walkthrough/scenarios.md) — 21 条操作链与 L1–L9 覆盖矩阵
+- [在线更新走查报告](walkthrough/report.md) — 缺陷、修复与残余风险
 - [AGENTS](../AGENTS.md) — AI / 维护者入口
 - [DEVELOPMENT](../DEVELOPMENT.md) — 项目概览与关键问题
 
@@ -33,6 +36,8 @@ related: []
 
 - [在文件夹中显示参数](pitfalls/explorer-reveal-select-arg.md) — `/select,` 必须独立成参
 - [列表点选不重绘](pitfalls/list-click-redraw.md) — 状态更新后要显式重绘
+- [更新握手时机](pitfalls/update-handshake-before-ready.md) — 主窗口与热键就绪后才写标记
+- [更新清理顺序](pitfalls/update-cleanup-before-single-instance.md) — 单实例接管后才清理残留
 
 ## 边界
 

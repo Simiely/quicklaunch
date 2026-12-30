@@ -49,8 +49,8 @@ cargo build --release
 
 ## 当前规模
 
-- 页面：7（critical=0）
-- 按 type：explanation=3, how-to=2, reference=2
+- 页面：12（critical=0）
+- 按 type：explanation=6, how-to=2, reference=4
 - 词表版本：2.10.0
 
 ## 边界

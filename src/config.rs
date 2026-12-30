@@ -258,6 +258,19 @@ impl Default for UiConfig {
     }
 }
 
+/// 系统启动行为：登录 Windows 时自动在后台启动 QuickLaunch（写入当前用户 Run 启动项）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupConfig {
+    pub with_windows: bool,
+}
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self { with_windows: true }
+    }
+}
+
 /// Agent 接入总开关：关闭后 `quicklaunch mcp` 拒绝所有请求。
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -283,6 +296,9 @@ pub struct Config {
     /// 界面显示选项（详情行等）；旧配置没有 [ui] 段时默认显示详情。
     #[serde(default)]
     pub ui: UiConfig,
+    /// 系统启动行为；旧配置没有 [startup] 段时默认随 Windows 启动。
+    #[serde(default)]
+    pub startup: StartupConfig,
     /// 旧版 config.toml 没有 [agent] 段时默认开启，保持兼容。
     #[serde(default)]
     pub agent: AgentConfig,
@@ -306,6 +322,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             appearance: AppearanceConfig::default(),
             ui: UiConfig::default(),
+            startup: StartupConfig::default(),
             agent: AgentConfig { enabled: true },
         }
     }
@@ -367,6 +384,7 @@ max_results = 30
         let cfg: Config = toml::from_str(old).expect("old config should parse");
         assert!(cfg.agent.enabled);
         assert!(cfg.ui.show_details);
+        assert!(cfg.startup.with_windows);
         // 旧配置没有本地检索后端字段：默认使用 Arke 并自动后台启动 Arke；Everything 自动启动默认关闭。
         assert_eq!(cfg.search.file_backend, FileBackend::Arke);
         assert!(cfg.search.auto_start_arke);
@@ -387,6 +405,20 @@ max_results = 30
         assert!(text.contains("excluded_paths"));
         let back: Config = toml::from_str(&text).expect("parse");
         assert_eq!(back.search.excluded_paths, vec![r"C:\Temp\secret.png".to_string()]);
+    }
+
+    #[test]
+    fn startup_with_windows_defaults_enabled_and_roundtrips() {
+        let cfg = Config::default();
+        assert!(cfg.startup.with_windows);
+        let text = toml::to_string_pretty(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert!(back.startup.with_windows);
+        let mut off = cfg;
+        off.startup.with_windows = false;
+        let text = toml::to_string_pretty(&off).expect("serialize");
+        let back: Config = toml::from_str(&text).expect("parse");
+        assert!(!back.startup.with_windows);
     }
 
     #[test]

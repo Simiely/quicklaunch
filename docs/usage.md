@@ -20,6 +20,7 @@ related: ["docs.mcp:see-also"]
 ## 启动与便携数据
 
 - 直接运行 `quicklaunch.exe`，程序常驻系统托盘。首次启动会在 exe 同目录创建 `state.json`（旧版会自动导入既有 `config.toml`/`urls.json`/`catalog.json`）。
+- 默认开启「开机自启」：登录 Windows 时自动在后台启动并常驻托盘，启动项写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `QuickLaunch`，可在设置「基本设置 → 唤起与结果 → 开机自启」关闭，或通过 `startup.with_windows = false` 配置关闭。
 - 配置、条目事实、网址和注解都保存在 exe 所在目录（便携模式）：
   - `state.json`：热键、扫描路径、最大结果数、文件后端与排序、窗口效果、详情/预览开关、Agent 开关、网址书签、条目注解
   - `state.json.bak`：上一次成功提交的备份
@@ -68,7 +69,7 @@ related: ["docs.mcp:see-also"]
 
 - 设置窗口分五页：**基本设置** / **网址书签** / **Agent 与网页** / **本地搜索** / **关于与更新**。
 - 左侧显示当前版本号（如 `v0.3.0`），右上角关闭窗口。
-- 「基本设置」可调整热键、最大结果数、扫描来源、附加扫描目录、窗口效果和是否显示详情。
+- 「基本设置」可调整热键、最大结果数、开机自启、扫描来源、附加扫描目录、窗口效果和是否显示详情。
 - 「Agent 与网页」可开关 Agent 接入（MCP）并打开本地管理网页。
 - 「关于与更新」可手动检查更新、查看版本说明与安装包大小、下载并安装；安装前会展示状态与进度，安装失败自动回滚；程序目录不可写时可点「手动下载」。
 - 命令行 `quicklaunch --check-update`：退出码 `0` 已是最新、`3` 发现新版本、`1` 检查失败。更新助手会在 `update/apply.log` 记录替换与回滚结果；正常启动不会联网，也不会改动 `state.json`、`icons/` 与配置。
