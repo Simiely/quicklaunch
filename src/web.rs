@@ -8,6 +8,7 @@
 use crate::core::{EntryKind, ItemId};
 use crate::repository::{signal_reload_in, AppState, Repository};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -89,6 +90,52 @@ fn url_icon_path(url: &str) -> PathBuf {
         .join(format!("{:016x}.ico", fnv1a(url)))
 }
 
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn host_icon_path(host: &str) -> PathBuf {
+    data_dir()
+        .join("icons")
+        .join(format!("host-{:016x}.ico", fnv1a(host)))
+}
+
+/// 单次请求的图标缓存索引：只枚举一次 icons 目录，避免对每个网址逐条做文件系统 stat。
+/// 与 favicon 缓存保持一致：先查旧版按完整 URL 的缓存，再查 host 级共享缓存。
+struct IconIndex {
+    files: HashSet<String>,
+}
+
+impl IconIndex {
+    fn load() -> Self {
+        let mut files = HashSet::new();
+        if let Ok(entries) = std::fs::read_dir(data_dir().join("icons")) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    files.insert(name.to_string());
+                }
+            }
+        }
+        Self { files }
+    }
+
+    fn has_url(&self, url: &str) -> bool {
+        if self.files.contains(&format!("{:016x}.ico", fnv1a(url))) {
+            return true;
+        }
+        host_of(url)
+            .map(|host| self.files.contains(&format!("host-{:016x}.ico", fnv1a(&host))))
+            .unwrap_or(false)
+    }
+}
+
 struct ViewItem {
     id: String,
     kind: String,
@@ -104,12 +151,15 @@ struct ViewItem {
     has_icon: bool,
 }
 
-/// 从统一状态仓库的 catalog + urls 生成网页视图；urls 是网址条目的唯一来源。
-fn collect_items(state: &AppState) -> Vec<ViewItem> {
+/// 从统一状态仓库的 catalog 生成网页视图；urls 是由 catalog 派生的运行态视图，
+/// 这里用哈希表做 O(1) 关联，避免逐条线性查找。
+fn collect_items(state: &AppState, icons: &IconIndex) -> Vec<ViewItem> {
     let url_entries = &state.urls;
     let catalog = &state.catalog;
-    let mut out: Vec<ViewItem> = Vec::new();
-    let mut seen_urls: Vec<String> = Vec::new();
+    let url_by_url: HashMap<&str, &crate::provider::UrlEntry> =
+        url_entries.iter().map(|e| (e.url.as_str(), e)).collect();
+    let mut out: Vec<ViewItem> = Vec::with_capacity(catalog.items.len());
+    let mut seen_urls: HashSet<&str> = HashSet::with_capacity(url_entries.len());
 
     for item in &catalog.items {
         let kind = match item.fact.kind {
@@ -121,8 +171,9 @@ fn collect_items(state: &AppState) -> Vec<ViewItem> {
         let mut tags = item.annotation.tags.clone();
         let mut note = item.annotation.note.clone();
         if item.fact.kind == EntryKind::Url {
-            seen_urls.push(item.fact.target.clone());
-            if let Some(entry) = url_entries.iter().find(|e| e.url == item.fact.target) {
+            let target = item.fact.target.as_str();
+            seen_urls.insert(target);
+            if let Some(entry) = url_by_url.get(target) {
                 if item.annotation.display_name.is_none() && !entry.name.trim().is_empty() {
                     name = entry.name.clone();
                 }
@@ -146,13 +197,13 @@ fn collect_items(state: &AppState) -> Vec<ViewItem> {
             pinned: item.annotation.pinned,
             hidden: item.annotation.hidden,
             sort_order: item.annotation.sort_order,
-            has_icon: item.fact.kind == EntryKind::Url && url_icon_path(&item.fact.target).exists(),
+            has_icon: item.fact.kind == EntryKind::Url && icons.has_url(&item.fact.target),
         });
     }
 
-    // urls.json 中新增、尚未进入 catalog 的网址也展示出来
+    // 兼容尚未进入 catalog 的网址（正常对账后不会出现）。
     for entry in url_entries {
-        if seen_urls.iter().any(|u| u == &entry.url) || entry.url.trim().is_empty() {
+        if seen_urls.contains(entry.url.as_str()) || entry.url.trim().is_empty() {
             continue;
         }
         out.push(ViewItem {
@@ -171,7 +222,7 @@ fn collect_items(state: &AppState) -> Vec<ViewItem> {
             pinned: false,
             hidden: false,
             sort_order: 0,
-            has_icon: url_icon_path(&entry.url).exists(),
+            has_icon: icons.has_url(&entry.url),
         });
     }
 
@@ -189,7 +240,8 @@ fn build_data_json() -> Result<Value, String> {
     let state = Repository::from_data_dir().load()?;
     let cfg = &state.config;
     let entries = &state.urls;
-    let items = collect_items(&state);
+    let icons = IconIndex::load();
+    let items = collect_items(&state, &icons);
     let program_count = items.iter().filter(|i| i.kind == "program").count();
     let url_count = items.iter().filter(|i| i.kind == "url").count();
     let other_count = items.len() - program_count - url_count;
@@ -275,15 +327,21 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
             let idx: Option<usize> = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("i=").and_then(|v| v.parse().ok()));
+            let icons = IconIndex::load();
             let items = Repository::from_data_dir()
                 .load()
-                .map(|state| collect_items(&state))
+                .map(|state| collect_items(&state, &icons))
                 .unwrap_or_default();
             if let Some(i) = idx {
                 if let Some(item) = items.get(i) {
                     if item.kind == "url" {
-                        let p = url_icon_path(&item.target);
-                        if let Ok(bytes) = std::fs::read(&p) {
+                        let mut bytes = std::fs::read(url_icon_path(&item.target));
+                        if bytes.is_err() {
+                            if let Some(host) = host_of(&item.target) {
+                                bytes = std::fs::read(host_icon_path(&host));
+                            }
+                        }
+                        if let Ok(bytes) = bytes {
                             return respond(&mut stream, 200, "image/x-icon", &bytes);
                         }
                     }

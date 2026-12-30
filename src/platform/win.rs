@@ -7834,6 +7834,13 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
     if !arke_path.is_empty() && !Path::new(&arke_path).is_file() {
         return Err("Arke 路径不存在：请填写 arke.exe 的完整路径，或留空自动探测".to_string());
     }
+    // 只做一次预读取：同时用于保留错误路径列表与比较旧热键/开机自启；事务内还会在锁下读取最新状态。
+    let repo = Repository::from_data_dir();
+    let before = repo.load().ok();
+    let excluded_paths = before
+        .as_ref()
+        .map(|s| s.config.search.excluded_paths.clone())
+        .unwrap_or_default();
     let search = SearchConfig {
         max_results,
         file_backend: st.file_backend,
@@ -7843,10 +7850,7 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         auto_start_everything: st.auto_start_everything,
         file_sort: st.file_sort,
         include_network_drives: st.include_network_drives,
-        excluded_paths: Repository::from_data_dir()
-            .load()
-            .map(|s| s.config.search.excluded_paths)
-            .unwrap_or_default(),
+        excluded_paths,
     };
     st.everything_path = everything_path;
     st.arke_path = arke_path;
@@ -7881,8 +7885,6 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
     let roots: Vec<PathBuf> = st.extra_folders.iter().map(PathBuf::from).collect();
     let short_facts = scan_shortcuts(&roots, st.start_menu, st.desktop);
     let new_urls = st.url_entries.clone();
-    let repo = Repository::from_data_dir();
-    let before = repo.load().ok();
     let old_startup = before.as_ref().map(|s| s.config.startup.with_windows);
     let old_hotkey = before.map(|s| s.config.hotkey);
     let main = st.main_hwnd;

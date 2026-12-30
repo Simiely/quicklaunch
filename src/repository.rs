@@ -8,23 +8,25 @@
 //! - 唯一变更通知：写入成功后统一更新 `reload.signal`。
 
 use crate::config::{data_dir, Config, MAX_RESULTS_LIMIT};
-use crate::core::{Catalog, EntryKind, Fact, ItemId};
+use crate::core::{Catalog, EntryKind, Fact, Item, ItemId};
 use crate::provider::UrlEntry;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const STATE_SCHEMA: u32 = 1;
+/// 当前状态文件格式版本。
+/// v2：网址只存于 catalog（`urls` 是派生运行态视图，不再写入磁盘），默认注解字段不序列化。
+pub const STATE_SCHEMA: u32 = 2;
 pub const STATE_FILE: &str = "state.json";
 const LOCK_TIMEOUT_MS: u32 = 5_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct AppState {
     #[serde(default = "default_schema")]
     pub schema: u32,
@@ -32,10 +34,56 @@ pub struct AppState {
     #[serde(default)]
     pub revision: u64,
     pub config: Config,
-    #[serde(default)]
+    /// 运行态网址视图：由 catalog 中 `source == "url"` 的条目派生，不单独落盘。
+    /// 启动/重载时从 catalog 重建；修改后调用 `reconcile_urls` 写回 catalog。
+    #[serde(skip_serializing)]
     pub urls: Vec<UrlEntry>,
     #[serde(default)]
     pub catalog: Catalog,
+}
+
+/// 读取磁盘格式的过渡结构：兼容 v1（含顶层 `urls`）与 v2（仅 catalog）。
+#[derive(Deserialize)]
+struct StoredState {
+    #[serde(default = "default_schema")]
+    schema: u32,
+    #[serde(default)]
+    revision: u64,
+    config: Config,
+    #[serde(default)]
+    urls: Option<Vec<UrlEntry>>,
+    #[serde(default)]
+    catalog: Catalog,
+}
+
+impl StoredState {
+    fn into_state(self) -> AppState {
+        let StoredState {
+            schema,
+            revision,
+            config,
+            urls,
+            catalog,
+        } = self;
+        let mut state = AppState {
+            schema,
+            revision,
+            config,
+            urls: Vec::new(),
+            catalog,
+        };
+        match urls {
+            // v1：urls 是网址来源，合并进 catalog；下次写入自动升级为 v2。
+            Some(urls) => {
+                state.urls = urls;
+                state.reconcile_urls();
+            }
+            // v2：catalog 是唯一来源，重建运行态网址视图。
+            None => state.hydrate_urls_from_catalog(),
+        }
+        state.normalize();
+        state
+    }
 }
 
 fn default_schema() -> u32 {
@@ -77,21 +125,44 @@ impl AppState {
         changed
     }
 
-    /// urls 是网址条目的唯一来源：事实和 tags/note 由它派生到 Catalog，其他注解保留。
-    /// 返回是否发生实际变化。
-    pub fn reconcile_urls(&mut self) -> bool {
-        let keep: HashSet<ItemId> = self
-            .urls
-            .iter()
-            .filter(|e| !e.url.trim().is_empty())
-            .map(|e| ItemId::new("url", e.url.trim()))
-            .collect();
-        let before = self.catalog.items.len();
-        self.catalog
+    /// 从 catalog 的 URL 条目重建运行态网址视图（保持 catalog 顺序）。
+    pub fn hydrate_urls_from_catalog(&mut self) {
+        self.urls = self
+            .catalog
             .items
-            .retain(|it| it.fact.source != "url" || keep.contains(&it.fact.id));
-        let mut changed = self.catalog.items.len() != before;
+            .iter()
+            .filter(|it| it.fact.source == "url" && it.fact.kind == EntryKind::Url)
+            .map(|it| UrlEntry {
+                name: it.fact.name.clone(),
+                url: it.fact.target.clone(),
+                tags: it.annotation.tags.clone(),
+                note: it.annotation.note.clone(),
+            })
+            .collect();
+    }
 
+    /// urls 是运行态网址视图：把名称/标签/备注同步到 catalog 的 URL 条目，并让 catalog 中的
+    /// URL 条目顺序与 urls 一致；分组/置顶/隐藏/排序等注解保留。返回是否发生实际变化。
+    pub fn reconcile_urls(&mut self) -> bool {
+        // 留下非 URL 条目的原位置，URL 槽位稍后按 urls 顺序回填。
+        let old_url_ids: Vec<ItemId> = self
+            .catalog
+            .items
+            .iter()
+            .filter(|it| it.fact.source == "url")
+            .map(|it| it.fact.id.clone())
+            .collect();
+        let mut existing: HashMap<ItemId, Item> = self
+            .catalog
+            .items
+            .iter()
+            .filter(|it| it.fact.source == "url")
+            .map(|it| (it.fact.id.clone(), it.clone()))
+            .collect();
+
+        let mut changed = false;
+        let mut desired: Vec<Item> = Vec::new();
+        let mut desired_index: HashMap<ItemId, usize> = HashMap::new();
         for e in &self.urls {
             let url = e.url.trim();
             if url.is_empty() {
@@ -111,28 +182,67 @@ impl AppState {
                 source: "url".to_string(),
                 keywords: Vec::new(),
             };
-            changed |= self.catalog.upsert_fact(fact);
-            if let Some(item) = self
-                .catalog
-                .items
-                .iter_mut()
-                .find(|it| it.fact.id == id)
-            {
-                if item.annotation.display_name.is_some() {
-                    item.annotation.display_name = None;
+            let index = if let Some(&index) = desired_index.get(&id) {
+                index
+            } else {
+                let item = existing.remove(&id).unwrap_or_else(|| {
                     changed = true;
-                }
-                if item.annotation.tags != e.tags {
-                    item.annotation.tags = e.tags.clone();
-                    changed = true;
-                }
-                if item.annotation.note != e.note {
-                    item.annotation.note = e.note.clone();
-                    changed = true;
-                }
+                    Item {
+                        fact: fact.clone(),
+                        annotation: Default::default(),
+                    }
+                });
+                desired.push(item);
+                desired_index.insert(id.clone(), desired.len() - 1);
+                desired.len() - 1
+            };
+            let item = &mut desired[index];
+            if item.fact != fact {
+                item.fact = fact;
+                changed = true;
+            }
+            if item.annotation.display_name.is_some() {
+                item.annotation.display_name = None;
+                changed = true;
+            }
+            if item.annotation.tags != e.tags {
+                item.annotation.tags = e.tags.clone();
+                changed = true;
+            }
+            if item.annotation.note != e.note {
+                item.annotation.note = e.note.clone();
+                changed = true;
             }
         }
-        changed
+
+        // 旧 URL 条目数量/顺序与目标不一致（含删除了条目或重排）也算变化。
+        if old_url_ids.len() != desired.len()
+            || old_url_ids
+                .iter()
+                .zip(desired.iter())
+                .any(|(old, new)| *old != new.fact.id)
+        {
+            changed = true;
+        }
+        if !changed {
+            return false;
+        }
+
+        // 非 URL 条目原位保留，URL 槽位按 urls 顺序回填；多出的槽位移除，不够则追加。
+        let mut iter = desired.into_iter();
+        let mut rebuilt = Vec::with_capacity(self.catalog.items.len());
+        for item in std::mem::take(&mut self.catalog.items) {
+            if item.fact.source == "url" {
+                if let Some(new_item) = iter.next() {
+                    rebuilt.push(new_item);
+                }
+            } else {
+                rebuilt.push(item);
+            }
+        }
+        rebuilt.extend(iter);
+        self.catalog.items = rebuilt;
+        true
     }
 }
 
@@ -200,8 +310,10 @@ impl Repository {
         state.normalize();
         let (out, changed) = f(&mut state)?;
         state.normalize();
-        state.schema = STATE_SCHEMA;
-        if changed {
+        // 旧格式（v1 含顶层 urls）即使内容没有变化，也借下一次事务写回 v2 精简格式。
+        let format_changed = state.schema < STATE_SCHEMA;
+        if changed || format_changed {
+            state.schema = STATE_SCHEMA;
             state.revision = state.revision.wrapping_add(1);
             write_state_atomic(&self.dir, &path, &state)?;
             signal_reload_in(&self.dir);
@@ -212,6 +324,7 @@ impl Repository {
     /// 无修改保存（仅用于导入/显式修复场景）；仍会递增 revision 并通知重载。
     pub fn save(&self, state: &mut AppState) -> Result<(), String> {
         let _lock = RepoLock::acquire(&self.dir)?;
+        state.reconcile_urls();
         state.normalize();
         state.schema = STATE_SCHEMA;
         state.revision = state.revision.wrapping_add(1);
@@ -309,10 +422,9 @@ impl Repository {
 fn read_state_strict(path: &Path) -> Result<AppState, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("读取状态文件失败（{}）：{e}", path.display()))?;
-    let mut state: AppState = serde_json::from_str(&text)
+    let stored: StoredState = serde_json::from_str(&text)
         .map_err(|e| format!("解析状态文件失败（{}）：{e}", path.display()))?;
-    state.normalize();
-    Ok(state)
+    Ok(stored.into_state())
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
@@ -673,6 +785,185 @@ mod tests {
             .unwrap();
         assert_eq!(state.revision, 1);
         assert_eq!(repo.load().unwrap().revision, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_state_omits_derived_urls_and_default_fields() {
+        let dir = temp_dir("compact");
+        let repo = Repository::new(&dir);
+        let mut state = repo.load().unwrap();
+        state.urls.push(UrlEntry {
+            name: "A".into(),
+            url: "https://a.example".into(),
+            tags: vec!["web".into()],
+            note: Some("备注A".into()),
+        });
+        assert!(state.reconcile_urls());
+        let id = ItemId::new("url", "https://a.example");
+        assert!(state.catalog.set_annotation(
+            &id,
+            Annotation {
+                tags: vec!["web".into()],
+                note: Some("备注A".into()),
+                group: Some("工具".into()),
+                pinned: true,
+                sort_order: 5,
+                ..Default::default()
+            },
+        ));
+        assert!(state.catalog.upsert_fact(Fact {
+            id: ItemId::new("shortcut", "a"),
+            kind: EntryKind::Program,
+            name: "A".into(),
+            target: "C:\\A.exe".into(),
+            source: "shortcut".into(),
+            keywords: Vec::new(),
+        }));
+        repo.save(&mut state).unwrap();
+
+        let text = std::fs::read_to_string(repo.state_path()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["schema"], 2);
+        assert!(value.get("urls").is_none(), "v2 不应再写顶层 urls");
+        let items = value["catalog"]["items"].as_array().unwrap();
+        let url_item = items.iter().find(|i| i["fact"]["source"] == "url").unwrap();
+        assert!(url_item["annotation"].get("display_name").is_none());
+        assert!(url_item["annotation"].get("hidden").is_none());
+        assert_eq!(url_item["annotation"]["group"], "工具");
+        assert_eq!(url_item["annotation"]["pinned"], true);
+        assert_eq!(url_item["annotation"]["sort_order"], 5);
+        let shortcut = items.iter().find(|i| i["fact"]["source"] == "shortcut").unwrap();
+        assert!(shortcut["annotation"].as_object().unwrap().is_empty());
+        assert!(shortcut["fact"].get("keywords").is_none());
+
+        let loaded = repo.load().unwrap();
+        assert_eq!(loaded.schema, 2);
+        assert_eq!(loaded.urls.len(), 1);
+        assert_eq!(loaded.urls[0].name, "A");
+        assert_eq!(loaded.urls[0].tags, vec!["web".to_string()]);
+        let ann = loaded.catalog.annotation(&id).unwrap();
+        assert_eq!(ann.group.as_deref(), Some("工具"));
+        assert!(ann.pinned);
+        assert_eq!(ann.sort_order, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_state_migrates_to_v2_and_preserves_order_and_annotations() {
+        let dir = temp_dir("v1migrate");
+        let repo = Repository::new(&dir);
+        let mut state = repo.load().unwrap();
+        for (name, url) in [("A", "https://a.example"), ("B", "https://b.example")] {
+            state.urls.push(UrlEntry {
+                name: name.into(),
+                url: url.into(),
+                tags: vec!["web".into()],
+                note: None,
+            });
+        }
+        assert!(state.reconcile_urls());
+        let id_a = ItemId::new("url", "https://a.example");
+        state.catalog.set_annotation(
+            &id_a,
+            Annotation {
+                tags: vec!["web".into()],
+                group: Some("G".into()),
+                pinned: true,
+                sort_order: 3,
+                ..Default::default()
+            },
+        );
+        repo.save(&mut state).unwrap();
+
+        // 模拟 v1 文件：schema=1，含顶层 urls，且用户在设置页改了名称/标签。
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(repo.state_path()).unwrap()).unwrap();
+        value["schema"] = serde_json::json!(1);
+        value["urls"] = serde_json::json!([
+            {"name": "B 改名", "url": "https://b.example", "tags": ["b"], "note": null},
+            {"name": "A 改名", "url": "https://a.example", "tags": ["a"], "note": "nA"}
+        ]);
+        std::fs::write(repo.state_path(), serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = repo.load().unwrap();
+        assert_eq!(loaded.schema, 1);
+        assert_eq!(loaded.urls[0].name, "B 改名");
+        assert_eq!(loaded.urls[1].name, "A 改名");
+        let ann = loaded.catalog.annotation(&id_a).unwrap();
+        assert_eq!(ann.group.as_deref(), Some("G"));
+        assert!(ann.pinned);
+        assert_eq!(ann.sort_order, 3);
+        assert_eq!(ann.tags, vec!["a".to_string()]);
+        assert_eq!(ann.note.as_deref(), Some("nA"));
+
+        // 启动对账即使无数据变化，也应把旧格式一次性写回 v2。
+        let (_, migrated) = repo
+            .update_ex(|s| {
+                let mut changed = s.reconcile_shortcuts(Vec::new());
+                changed |= s.reconcile_urls();
+                Ok(((), changed))
+            })
+            .unwrap();
+        assert_eq!(migrated.schema, 2);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(repo.state_path()).unwrap()).unwrap();
+        assert_eq!(raw["schema"], 2);
+        assert!(raw.get("urls").is_none());
+        let again = repo.load().unwrap();
+        let url_ids: Vec<&str> = again
+            .catalog
+            .items
+            .iter()
+            .filter(|i| i.fact.source == "url")
+            .map(|i| i.fact.target.as_str())
+            .collect();
+        assert_eq!(url_ids, vec!["https://b.example", "https://a.example"]);
+        let again_ann = again.catalog.annotation(&id_a).unwrap();
+        assert_eq!(again_ann.group.as_deref(), Some("G"));
+        assert!(again_ann.pinned);
+        assert_eq!(again_ann.sort_order, 3);
+
+        // 再次无变化启动：不应再写盘。
+        let rev = again.revision;
+        repo.update_ex(|s| {
+            let mut changed = s.reconcile_shortcuts(Vec::new());
+            changed |= s.reconcile_urls();
+            Ok(((), changed))
+        })
+        .unwrap();
+        assert_eq!(repo.load().unwrap().revision, rev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_urls_reorders_catalog_url_slots() {
+        let dir = temp_dir("urlorder");
+        let repo = Repository::new(&dir);
+        let mut state = repo.load().unwrap();
+        for url in ["https://a.example", "https://b.example", "https://c.example"] {
+            state.urls.push(UrlEntry {
+                name: url.into(),
+                url: url.into(),
+                tags: vec![],
+                note: None,
+            });
+        }
+        assert!(state.reconcile_urls());
+        state.urls = vec![state.urls[2].clone(), state.urls[0].clone(), state.urls[1].clone()];
+        assert!(state.reconcile_urls());
+        let order: Vec<&str> = state
+            .catalog
+            .items
+            .iter()
+            .filter(|i| i.fact.source == "url")
+            .map(|i| i.fact.target.as_str())
+            .collect();
+        assert_eq!(order, vec!["https://c.example", "https://a.example", "https://b.example"]);
+        repo.save(&mut state).unwrap();
+        let loaded = repo.load().unwrap();
+        let urls: Vec<&str> = loaded.urls.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://c.example", "https://a.example", "https://b.example"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

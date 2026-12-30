@@ -40,7 +40,16 @@ pub struct Fact {
     /// 来源分组（开始菜单 / 桌面 / 用户文件夹 / 网址 …）。
     pub source: String,
     /// 来源附带的只读关键词（如快捷方式目录名），不参与用户编辑。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &i32) -> bool {
+    *value == 0
 }
 
 /// 注解层：用户可编辑字段，与事实分离存储。
@@ -49,20 +58,23 @@ pub struct Fact {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     /// 用户覆盖显示的名称；为空则回退到 Fact.name。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// 单层分组（工作 / 学习 / 工具 …）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// 收藏置顶。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
     /// 隐藏：默认不出现在主列表，查询可显式包含。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
     /// 排序权重；数值越小越靠前。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub sort_order: i32,
 }
 
