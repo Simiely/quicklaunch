@@ -118,20 +118,21 @@ fn run_main() -> Result<(), String> {
     let roots: Vec<PathBuf> = cfg.scan.extra_folders.iter().map(PathBuf::from).collect();
 
     // 所有状态修改统一走 Repository 事务：扫描结果整体对账，urls 作为网址唯一来源，
-    // 写入成功后统一发 reload 通知。
-    repo.update(|state| {
+    // 写入成功后统一发 reload 通知。扫描放在事务锁外，避免扫描期间阻塞 MCP/外部工具。
+    // 对账无变化时不写盘、不发 reload，并直接使用事务回传的状态，避免重复读取。
+    let facts = {
         let shortcuts = ShortcutProvider {
             roots: roots.clone(),
-            start_menu: state.config.scan.start_menu,
-            desktop: state.config.scan.desktop,
+            start_menu: cfg.scan.start_menu,
+            desktop: cfg.scan.desktop,
         };
-        let facts = collect_all(&[Box::new(shortcuts) as Box<dyn SourceProvider>]);
-        state.reconcile_shortcuts(facts);
-        state.reconcile_urls();
-        Ok(())
+        collect_all(&[Box::new(shortcuts) as Box<dyn SourceProvider>])
+    };
+    let (_, state) = repo.update_ex(|state| {
+        let mut changed = state.reconcile_shortcuts(facts);
+        changed |= state.reconcile_urls();
+        Ok(((), changed))
     })?;
-
-    let state = repo.load()?;
     let cfg = state.config;
 
     #[cfg(windows)]

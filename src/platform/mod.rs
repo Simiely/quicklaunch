@@ -67,7 +67,6 @@ pub fn run(
         icons: Vec::new(),
         icon_store: win::IconStore::new(),
         icon_gen: 0,
-        fetching: std::collections::HashSet::new(),
         theme: None,
         tray_added: false,
         prev_empty: false,

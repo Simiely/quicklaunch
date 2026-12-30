@@ -65,26 +65,32 @@ impl AppState {
     }
 
     /// 用最新一次扫描结果整体对账快捷方式：新增、更新，并删除已不存在的 shortcut 来源条目。
-    /// 其他来源（manual / url / 外部索引）及其注解保持不变。
-    pub fn reconcile_shortcuts(&mut self, facts: Vec<Fact>) {
+    /// 其他来源（manual / url / 外部索引）及其注解保持不变。返回是否发生实际变化。
+    pub fn reconcile_shortcuts(&mut self, facts: Vec<Fact>) -> bool {
         let keep: HashSet<ItemId> = facts.iter().map(|f| f.id.clone()).collect();
+        let before = self.catalog.items.len();
         self.catalog
             .items
             .retain(|it| it.fact.source != "shortcut" || keep.contains(&it.fact.id));
-        self.catalog.upsert_facts(facts);
+        let mut changed = self.catalog.items.len() != before;
+        changed |= self.catalog.upsert_facts(facts);
+        changed
     }
 
     /// urls 是网址条目的唯一来源：事实和 tags/note 由它派生到 Catalog，其他注解保留。
-    pub fn reconcile_urls(&mut self) {
+    /// 返回是否发生实际变化。
+    pub fn reconcile_urls(&mut self) -> bool {
         let keep: HashSet<ItemId> = self
             .urls
             .iter()
             .filter(|e| !e.url.trim().is_empty())
             .map(|e| ItemId::new("url", e.url.trim()))
             .collect();
+        let before = self.catalog.items.len();
         self.catalog
             .items
             .retain(|it| it.fact.source != "url" || keep.contains(&it.fact.id));
+        let mut changed = self.catalog.items.len() != before;
 
         for e in &self.urls {
             let url = e.url.trim();
@@ -105,18 +111,28 @@ impl AppState {
                 source: "url".to_string(),
                 keywords: Vec::new(),
             };
-            self.catalog.upsert_fact(fact);
+            changed |= self.catalog.upsert_fact(fact);
             if let Some(item) = self
                 .catalog
                 .items
                 .iter_mut()
                 .find(|it| it.fact.id == id)
             {
-                item.annotation.display_name = None;
-                item.annotation.tags = e.tags.clone();
-                item.annotation.note = e.note.clone();
+                if item.annotation.display_name.is_some() {
+                    item.annotation.display_name = None;
+                    changed = true;
+                }
+                if item.annotation.tags != e.tags {
+                    item.annotation.tags = e.tags.clone();
+                    changed = true;
+                }
+                if item.annotation.note != e.note {
+                    item.annotation.note = e.note.clone();
+                    changed = true;
+                }
             }
         }
+        changed
     }
 }
 
@@ -163,6 +179,17 @@ impl Repository {
         &self,
         f: impl FnOnce(&mut AppState) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.update_ex(|state| Ok((f(state)?, true)))
+            .map(|(out, _)| out)
+    }
+
+    /// 同 [`update`]，但由闭包返回 `(结果, 是否实际有变化)`，并回传提交后的最新状态，
+    /// 供调用方直接使用，免去写后再读一次。`changed == false` 时不写盘、不递增 revision、
+    /// 不发 reload 通知。闭包返回 Err 时仍保持事务语义：不写盘。
+    pub fn update_ex<T>(
+        &self,
+        f: impl FnOnce(&mut AppState) -> Result<(T, bool), String>,
+    ) -> Result<(T, AppState), String> {
         let _lock = RepoLock::acquire(&self.dir)?;
         let path = self.state_path();
         let mut state = if path.is_file() {
@@ -171,13 +198,15 @@ impl Repository {
             self.import_legacy_or_default()?
         };
         state.normalize();
-        let out = f(&mut state)?;
+        let (out, changed) = f(&mut state)?;
         state.normalize();
         state.schema = STATE_SCHEMA;
-        state.revision = state.revision.wrapping_add(1);
-        write_state_atomic(&self.dir, &path, &state)?;
-        signal_reload_in(&self.dir);
-        Ok(out)
+        if changed {
+            state.revision = state.revision.wrapping_add(1);
+            write_state_atomic(&self.dir, &path, &state)?;
+            signal_reload_in(&self.dir);
+        }
+        Ok((out, state))
     }
 
     /// 无修改保存（仅用于导入/显式修复场景）；仍会递增 revision 并通知重载。
@@ -597,6 +626,53 @@ mod tests {
         });
         state.reconcile_urls();
         assert_eq!(state.catalog.items.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_ex_skips_write_when_unchanged_and_reports_reconcile_change() {
+        let dir = temp_dir("skip_write");
+        let repo = Repository::new(&dir);
+        repo.load().unwrap();
+        let before_text = std::fs::read_to_string(repo.state_path()).unwrap();
+        let before_meta = std::fs::metadata(repo.state_path()).unwrap().modified().unwrap();
+        let (_, state) = repo
+            .update_ex(|s| {
+                let mut changed = s.reconcile_shortcuts(Vec::new());
+                changed |= s.reconcile_urls();
+                Ok(((), changed))
+            })
+            .unwrap();
+        assert_eq!(state.revision, 0);
+        assert_eq!(before_text, std::fs::read_to_string(repo.state_path()).unwrap());
+        assert_eq!(before_meta, std::fs::metadata(repo.state_path()).unwrap().modified().unwrap());
+
+        // 真实变化：写入、递增 revision，并回传与磁盘一致的新状态
+        let fact = Fact {
+            id: ItemId::new("shortcut", "a"),
+            kind: EntryKind::Program,
+            name: "A".into(),
+            target: "C:\\A.exe".into(),
+            source: "shortcut".into(),
+            keywords: vec![],
+        };
+        let (_, state) = repo
+            .update_ex(|s| {
+                let changed = s.reconcile_shortcuts(vec![fact.clone()]);
+                Ok(((), changed))
+            })
+            .unwrap();
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.catalog.items.len(), 1);
+        // 再对账一次相同事实：不产生变化，不再次写盘
+        let (_, state) = repo
+            .update_ex(|s| {
+                let changed = s.reconcile_shortcuts(vec![fact]);
+                Ok(((), changed))
+            })
+            .unwrap();
+        assert_eq!(state.revision, 1);
+        assert_eq!(repo.load().unwrap().revision, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -211,6 +211,8 @@ const NIN_KEYSELECT: u32 = 0x0401;
 
 /// 内嵌的应用图标（托盘 / 兜底默认图标）。
 const APP_ICON_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
+/// 内嵌的网址默认图标：站点没有 favicon 或拉取失败时显示，避免出现空白文件图标。
+const DEFAULT_URL_ICON_BYTES: &[u8] = include_bytes!("../../assets/default_url.ico");
 
 // 配色（COLORREF = 0x00BBGGRR）—— 深色模式；与 quicklaunch-ui-demo.html 的设计 Token 对齐
 const COLOR_BG: u32 = 0x0018120F; // 主背景 #0F1218（同时是旧版亚克力色键）
@@ -674,7 +676,6 @@ pub struct App {
     pub icons: Vec<Option<Arc<OwnedIcon>>>,
     pub icon_store: IconStore,
     pub icon_gen: u32,
-    pub fetching: HashSet<String>,
     pub tray_added: bool,
     pub prev_empty: bool,
     /// 输入法是否正在组合（preedit）中；组合期间不绘制占位提示，避免与输入法文字互相覆盖截断。
@@ -1603,36 +1604,109 @@ unsafe fn load_ico_file(path: &PathBuf) -> isize {
     }
 }
 
-fn url_icon_cache_path(url: &str) -> PathBuf {
+fn fnv1a_64(bytes: &[u8]) -> u64 {
     // FNV-1a 64 当文件名，稳定且无额外依赖
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in url.bytes() {
+    for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    h
+}
+
+fn url_icon_cache_path(url: &str) -> PathBuf {
     ql_data_dir()
         .join("icons")
-        .join(format!("{h:016x}.ico"))
+        .join(format!("{:016x}.ico", fnv1a_64(url.as_bytes())))
+}
+
+/// host 级 favicon 缓存：同一站点下的多个网址共用一个图标，只下载一次。
+fn host_icon_cache_path(host: &str) -> PathBuf {
+    ql_data_dir()
+        .join("icons")
+        .join(format!("host-{:016x}.ico", fnv1a_64(host.as_bytes())))
 }
 
 fn host_of(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1).unwrap_or(url);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host = host.rsplit('@').next().unwrap_or(host);
     if host.is_empty() {
         None
     } else {
-        Some(host.to_string())
+        // 域名大小写不敏感；统一小写，作为 host 去重与缓存键
+        Some(host.to_ascii_lowercase())
     }
 }
 
-/// 后台拉取网站 favicon：用系统自带 curl，限时 4 秒、限 64KB，成功后写缓存并通知窗口重绘。
-/// 不阻塞 UI 线程，失败就保持默认地球图标；同一站点本次运行只尝试一次。
+/// 已有缓存返回可读取的路径：先查旧版按完整 URL 的缓存，再查 host 级共享缓存。
+fn favicon_cache_path(url: &str) -> Option<PathBuf> {
+    let url_cache = url_icon_cache_path(url);
+    if url_cache.is_file() {
+        return Some(url_cache);
+    }
+    let host = host_of(url)?;
+    let host_cache = host_icon_cache_path(&host);
+    if host_cache.is_file() {
+        Some(host_cache)
+    } else {
+        None
+    }
+}
+
+fn remove_favicon_cache(url: &str) {
+    let _ = std::fs::remove_file(url_icon_cache_path(url));
+    if let Some(host) = host_of(url) {
+        let _ = std::fs::remove_file(host_icon_cache_path(&host));
+    }
+}
+
+/// favicon 拉取状态：同一 host 同时只拉一次；失败的 host 本次运行内不再自动重试，
+/// 由用户点「刷新图标」显式清除失败记录后再试。
+#[derive(Default)]
+struct FaviconTracker {
+    active_hosts: HashSet<String>,
+    failed_hosts: HashSet<String>,
+}
+
+impl FaviconTracker {
+    fn begin(&mut self, host: &str) -> bool {
+        if self.failed_hosts.contains(host) || !self.active_hosts.insert(host.to_string()) {
+            return false;
+        }
+        true
+    }
+
+    fn finish(&mut self, host: &str, ok: bool) {
+        self.active_hosts.remove(host);
+        if !ok {
+            self.failed_hosts.insert(host.to_string());
+        }
+    }
+
+    fn clear_failure(&mut self, host: &str) {
+        self.failed_hosts.remove(host);
+    }
+}
+
+static FAVICON_TRACKER: OnceLock<Mutex<FaviconTracker>> = OnceLock::new();
+fn favicon_tracker() -> &'static Mutex<FaviconTracker> {
+    FAVICON_TRACKER.get_or_init(|| Mutex::new(FaviconTracker::default()))
+}
+
+/// 后台拉取网站 favicon：用系统自带 curl，限时 4 秒、限 64KB，成功后写 host 级缓存并通知窗口重绘。
+/// 不阻塞 UI 线程；失败或拉取期间保持默认地球图标，同一站点本次运行只尝试一次。
 /// 注意：保存设置时可能一次新增很多网址，不能让每个网址都直接起一个控制台进程——
 /// curl 是控制台程序，未设置 CREATE_NO_WINDOW 时 Windows 会为每次调用弹出 cmd 黑窗。
 /// 这里统一走「最多 4 个隐藏窗口 worker + 任务队列」，既不弹窗也避免几十个进程同时抢占 CPU。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FAVICON_WORKERS_MAX: usize = 4;
-static FAVICON_QUEUE: Mutex<VecDeque<(usize, String)>> = Mutex::new(VecDeque::new());
+struct FaviconJob {
+    hwnd_val: usize,
+    url: String,
+    host: String,
+}
+static FAVICON_QUEUE: Mutex<VecDeque<FaviconJob>> = Mutex::new(VecDeque::new());
 static FAVICON_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 fn ensure_favicon_worker() {
@@ -1658,7 +1732,17 @@ fn favicon_worker_loop() {
             .ok()
             .and_then(|mut q| q.pop_front());
         match job {
-            Some((hwnd_val, url)) => fetch_favicon_blocking(hwnd_val, &url),
+            Some(job) => {
+                let ok = fetch_favicon_blocking(&job.url, &job.host);
+                if let Ok(mut tracker) = favicon_tracker().lock() {
+                    tracker.finish(&job.host, ok);
+                }
+                if ok {
+                    unsafe {
+                        PostMessageW(job.hwnd_val as HWND, WM_APP_ICON, 0, 0);
+                    }
+                }
+            }
             None => {
                 FAVICON_WORKERS.fetch_sub(1, Ordering::SeqCst);
                 // 退出前再确认一次，避免和刚入队的新任务擦肩而过。
@@ -1676,23 +1760,42 @@ fn favicon_worker_loop() {
 }
 
 fn spawn_favicon_fetch(hwnd: HWND, url: String) {
-    if host_of(&url).is_none() || url_icon_cache_path(&url).exists() {
+    let url = url.trim().to_string();
+    if url.is_empty() || favicon_cache_path(&url).is_some() {
         return;
     }
-    if let Ok(mut q) = FAVICON_QUEUE.lock() {
-        if q.iter().any(|(_, pending)| pending == &url) {
-            return;
+    let Some(host) = host_of(&url) else {
+        return;
+    };
+    let accepted = match favicon_tracker().lock() {
+        Ok(mut tracker) => tracker.begin(&host),
+        Err(_) => return,
+    };
+    if !accepted {
+        return;
+    }
+    let pushed = match FAVICON_QUEUE.lock() {
+        Ok(mut q) => {
+            q.push_back(FaviconJob {
+                hwnd_val: hwnd as usize,
+                url,
+                host: host.clone(),
+            });
+            true
         }
-        q.push_back((hwnd as usize, url));
+        Err(_) => false,
+    };
+    if !pushed {
+        if let Ok(mut tracker) = favicon_tracker().lock() {
+            tracker.active_hosts.remove(&host);
+        }
+        return;
     }
     ensure_favicon_worker();
 }
 
-fn fetch_favicon_blocking(hwnd_val: usize, url: &str) {
-    let cache = url_icon_cache_path(url);
-    let Some(host) = host_of(url) else {
-        return;
-    };
+fn fetch_favicon_blocking(url: &str, host: &str) -> bool {
+    let cache = host_icon_cache_path(host);
     let scheme = if url.starts_with("http://") { "http" } else { "https" };
     let fav_url = format!("{scheme}://{host}/favicon.ico");
     if let Some(dir) = cache.parent() {
@@ -1732,23 +1835,27 @@ fn fetch_favicon_blocking(hwnd_val: usize, url: &str) {
                     && bytes[1] == 0
                     && bytes[2] == 1
                     && bytes[3] == 0
-                    && std::fs::rename(&tmp, &cache).is_ok()
                 {
-                    ok = true;
+                    // Windows 上 rename 不能覆盖已存在的目标文件，先移除旧缓存
+                    let _ = std::fs::remove_file(&cache);
+                    if std::fs::rename(&tmp, &cache).is_ok() {
+                        ok = true;
+                    }
                 }
             }
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    if ok {
-        unsafe {
-            PostMessageW(hwnd_val as HWND, WM_APP_ICON, 0, 0);
-        }
-    }
+    ok
 }
 
-/// .url 文件的系统默认图标（地球），作为 favicon 未就绪/拉取失败时的占位。
+/// 网址默认图标：站点没有 favicon、拉取中或拉取失败时显示内嵌地球图标；
+/// 内嵌资源加载失败才回退到系统 .url 关联图标。
 unsafe fn default_url_icon() -> isize {
+    let icon = load_icon_from_ico_sized(DEFAULT_URL_ICON_BYTES, 32);
+    if icon != 0 {
+        return icon;
+    }
     let mut sfi: SHFILEINFOW = zeroed();
     let fake = wide("quicklaunch\\site.url");
     let ok = SHGetFileInfoW(
@@ -1919,8 +2026,17 @@ fn icon_worker_loop() {
             if let Some(ext) = job.key.strip_prefix("fileext:") {
                 shell_icon_for_extension(ext)
             } else if let Some(url) = job.key.strip_prefix("url:") {
-                let path = url_icon_cache_path(url);
-                let disk = if path.exists() { load_ico_file(&path) } else { 0 };
+                let disk = match favicon_cache_path(url) {
+                    Some(path) => {
+                        let h = load_ico_file(&path);
+                        if h == 0 {
+                            // 缓存损坏：删掉后按缺图标处理，允许重新拉取
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        h
+                    }
+                    None => 0,
+                };
                 if disk != 0 {
                     disk
                 } else {
@@ -7640,9 +7756,15 @@ unsafe fn settings_url_button(hwnd: HWND, st: &mut SettingsState, which: usize) 
                 st.status = "请先选中或填写一个网址，再刷新图标".to_string();
                 st.status_err = true;
             } else {
-                let cache = url_icon_cache_path(&url);
-                if cache.exists() {
-                    let _ = std::fs::remove_file(&cache);
+                remove_favicon_cache(&url);
+                if let Some(host) = host_of(&url) {
+                    if let Ok(mut tracker) = favicon_tracker().lock() {
+                        tracker.clear_failure(&host);
+                    }
+                }
+                // 清掉内存中的旧图标（含默认图标），让主窗口立即重新加载并触发一次新的拉取
+                if !st.main_hwnd.is_null() {
+                    PostMessageW(st.main_hwnd, WM_APP_ICON, 0, 0);
                 }
                 spawn_favicon_fetch(st.main_hwnd, url);
                 st.status = "已请求重新下载网站图标，稍后回到主窗口查看".to_string();
@@ -7760,11 +7882,9 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
     let short_facts = scan_shortcuts(&roots, st.start_menu, st.desktop);
     let new_urls = st.url_entries.clone();
     let repo = Repository::from_data_dir();
-    let old_startup = repo
-        .load()
-        .ok()
-        .map(|s| s.config.startup.with_windows);
-    let old_hotkey = repo.load().ok().map(|s| s.config.hotkey);
+    let before = repo.load().ok();
+    let old_startup = before.as_ref().map(|s| s.config.startup.with_windows);
+    let old_hotkey = before.map(|s| s.config.hotkey);
     let main = st.main_hwnd;
     let app = APP_PTR as *mut App;
     let has_app = !app.is_null() && !main.is_null() && (*app).hwnd == main;
@@ -7785,24 +7905,27 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         }
         return Err(format!("开机自启设置未生效，设置未保存：{e}"));
     }
-    if let Err(e) = repo.update(|state| {
+    // 设置保存是一次显式提交，始终落盘；事务直接回传提交后的状态，避免写后再读一次。
+    let saved_state = match repo.update_ex(|state| {
         state.config = new_cfg;
         state.urls = new_urls;
         state.reconcile_shortcuts(short_facts);
         state.reconcile_urls();
-        Ok(())
+        Ok(((), true))
     }) {
-        if has_app {
-            if let Some(old) = &old_hotkey {
-                let _ = apply_hotkey_runtime(main, &old.modifiers, &old.key);
+        Ok((_, state)) => state,
+        Err(e) => {
+            if has_app {
+                if let Some(old) = &old_hotkey {
+                    let _ = apply_hotkey_runtime(main, &old.modifiers, &old.key);
+                }
             }
+            if let Some(old) = old_startup {
+                let _ = sync_windows_autostart(old);
+            }
+            return Err(e);
         }
-        if let Some(old) = old_startup {
-            let _ = sync_windows_autostart(old);
-        }
-        return Err(e);
-    }
-    let saved_state = repo.load()?;
+    };
     // 保存成功后记下已应用方案，关闭设置窗口时不再回滚；主窗口与设置窗口热生效
     st.saved_glass = st.glass;
     st.glass_tint = glass_tint.clone();
@@ -7833,12 +7956,8 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         }
         // 使用事务提交后的 Catalog 快照，不再由设置窗口写回旧 Catalog
         a.catalog = saved_state.catalog;
-        for e in &st.url_entries {
-            if !e.url.trim().is_empty() && !url_icon_cache_path(&e.url).exists() {
-                spawn_favicon_fetch(main, e.url.clone());
-            }
-        }
-        // 清掉网址图标内存缓存（磁盘缓存文件不变，下次绘制重新加载）
+        // 清掉网址图标内存缓存（磁盘缓存文件不变，下次绘制重新加载）。
+        // 缺图标的网址由结果列表实际请求图标时按需拉取，不在保存时全量预取。
         a.icon_store.remove_url_icons();
         a.icons = vec![None; a.results.len()];
         refresh_list(a);
@@ -11127,7 +11246,6 @@ unsafe fn paint_footer(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLa
 unsafe fn reload_from_disk(hwnd: HWND, app: &mut App) {
     let Ok(AppState {
         config: cfg,
-        urls: url_entries,
         catalog,
         ..
     }) = Repository::from_data_dir().load()
@@ -11155,18 +11273,9 @@ unsafe fn reload_from_disk(hwnd: HWND, app: &mut App) {
         let _ = install_keyboard_hook(&cfg.hotkey.modifiers, &cfg.hotkey.key);
     }
 
-    // 清理网址图标内存缓存；新增缺图标的网址后台拉取
+    // 清理网址图标内存缓存；缺图标的行由列表绘制时按需拉取，不在重载时全量预取
     app.icon_store.remove_url_icons();
     app.icons = vec![None; app.results.len()];
-    for e in &url_entries {
-        if !e.url.trim().is_empty()
-            && !url_icon_cache_path(&e.url).exists()
-            && !app.fetching.contains(&e.url)
-        {
-            app.fetching.insert(e.url.clone());
-            spawn_favicon_fetch(hwnd, e.url.clone());
-        }
-    }
     // 配置变化（含 MCP/外部工具改写）同步详情行开关与窗口模糊效果，并按新行高重新布局
     app.show_details = cfg.ui.show_details;
     app.preview_enabled = cfg.ui.show_preview;
@@ -12886,6 +12995,10 @@ mod tests {
             assert!(app_icon != 0, "内嵌 app.ico 应能解析出 HICON");
             DestroyIcon(app_icon as HICON);
 
+            let embedded_default = load_icon_from_ico_sized(DEFAULT_URL_ICON_BYTES, 32);
+            assert!(embedded_default != 0, "内嵌 default_url.ico 应能解析出 HICON");
+            DestroyIcon(embedded_default as HICON);
+
             let url_icon = default_url_icon();
             assert!(url_icon != 0, ".url 默认图标应能加载");
             DestroyIcon(url_icon as HICON);
@@ -13063,6 +13176,37 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(fact_budget.visited <= 3);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_of_normalizes_case_and_strips_userinfo() {
+        assert_eq!(
+            host_of("https://GitHub.com/Simiely/quicklaunch?tab=readme"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            host_of("https://user:pass@Example.COM:8443/path"),
+            Some("example.com:8443".to_string())
+        );
+        assert_eq!(host_of("https:///nohost"), None);
+        assert_eq!(host_of(""), None);
+    }
+
+    #[test]
+    fn favicon_tracker_dedupes_host_and_cools_down_failures() {
+        let mut tracker = FaviconTracker::default();
+        // 同一 host 同时只允许一个任务
+        assert!(tracker.begin("github.com"));
+        assert!(!tracker.begin("github.com"));
+        assert!(tracker.begin("example.com"));
+        // 失败后本次运行不再自动重试；显式刷新可清除冷却
+        tracker.finish("github.com", false);
+        assert!(!tracker.begin("github.com"));
+        tracker.finish("example.com", true);
+        assert!(tracker.begin("example.com"));
+        tracker.finish("example.com", true);
+        tracker.clear_failure("github.com");
+        assert!(tracker.begin("github.com"));
     }
 }
 

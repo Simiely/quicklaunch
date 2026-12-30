@@ -15,21 +15,34 @@ pub struct Catalog {
 #[allow(dead_code)]
 impl Catalog {
     /// 注入一条事实；若条目已存在，保留原有注解（事实更新不覆盖用户编辑）。
-    pub fn upsert_fact(&mut self, fact: Fact) {
+    /// 返回是否实际新增或修改了条目。
+    pub fn upsert_fact(&mut self, fact: Fact) -> bool {
         match self.items.iter_mut().find(|i| i.fact.id == fact.id) {
-            Some(existing) => existing.fact = fact,
-            None => self.items.push(Item {
-                fact,
-                annotation: Annotation::default(),
-            }),
+            Some(existing) => {
+                if existing.fact == fact {
+                    false
+                } else {
+                    existing.fact = fact;
+                    true
+                }
+            }
+            None => {
+                self.items.push(Item {
+                    fact,
+                    annotation: Annotation::default(),
+                });
+                true
+            }
         }
     }
 
     /// 批量注入事实。
-    pub fn upsert_facts(&mut self, facts: impl IntoIterator<Item = Fact>) {
+    pub fn upsert_facts(&mut self, facts: impl IntoIterator<Item = Fact>) -> bool {
+        let mut changed = false;
         for fact in facts {
-            self.upsert_fact(fact);
+            changed |= self.upsert_fact(fact);
         }
+        changed
     }
 
     /// 读取注解（不可变）。

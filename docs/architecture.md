@@ -36,7 +36,7 @@ mcp / web（外围接口，共用 repository）
 ## 启动与查询数据流
 
 1. `main.rs` 判断 `quicklaunch mcp` 进入 MCP；否则通过命名互斥体保证单实例。
-2. `Repository::load` 读取 `state.json`（首次启动自动导入旧 `config.toml`/`urls.json`/`catalog.json`）；扫描快捷方式与网址后一次事务提交，保留现有注解。
+2. `Repository::load` 读取 `state.json`（首次启动自动导入旧 `config.toml`/`urls.json`/`catalog.json`）；扫描快捷方式与网址后通过 `Repository::update_ex` 对账，无变化时不写盘、不发 reload，并直接复用事务回传的状态，保留现有注解。
 3. Windows 消息循环中，输入变化触发查询：应用/网址从内存 Catalog 检索；本地文件调用 Arke 或 Everything 后端获取候选，再统一去重、筛选、排序并截断到 `max_results`。非相关度排序的元数据 stat 下放后台 worker。
 4. 右侧详情面板按选中项异步加载预览；`Ctrl+D` 切换显隐；窗口效果为默认纯深色或旧版亚克力。
 5. MCP / 网页通过 `Repository::update` 事务写入配置、网址或注解，成功后写 `reload.signal`；800ms 定时器检测并热重载配置、重注册热键与刷新列表。

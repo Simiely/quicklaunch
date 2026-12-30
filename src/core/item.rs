@@ -29,7 +29,7 @@ pub enum EntryKind {
 }
 
 /// 事实层：Provider 上报的只读信息，禁止在 Provider 内做用户注解。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fact {
     pub id: ItemId,
     pub kind: EntryKind,

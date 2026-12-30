@@ -24,7 +24,7 @@ related: ["docs.mcp:see-also"]
 - 配置、条目事实、网址和注解都保存在 exe 所在目录（便携模式）：
   - `state.json`：热键、扫描路径、最大结果数、文件后端与排序、窗口效果、详情/预览开关、Agent 开关、网址书签、条目注解
   - `state.json.bak`：上一次成功提交的备份
-  - `icons/`：网址 favicon 与图标缓存
+  - `icons/`：网址 favicon 缓存（`host-*.ico` 为同一站点共享图标）
   - `preview.html` / `reload.signal`：卡片预览与热重载信号
 - 迁移机器时把 exe、`state.json` 与 `icons/` 一起复制即可；Everything 后端不要求复制 DLL。
 
