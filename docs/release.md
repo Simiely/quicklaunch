@@ -47,7 +47,7 @@ cargo build --release
 # 产物：target\release\quicklaunch.exe
 ```
 
-当前测试数：62（`cargo test --release`）。已知 `cargo build --release` 有编译告警，作为技术债记录，暂不作为门禁失败条件。
+当前测试数：64（`cargo test --release`）。已知 `cargo build --release` 有编译告警，作为技术债记录，暂不作为门禁失败条件。
 
 ## Windows 发布/部署步骤（手动覆盖）
 
@@ -107,7 +107,7 @@ target\release\quicklaunch.exe --check-update
 
 - [ ] 设置窗口版本号与 `Cargo.toml` 一致
 - [ ] 开机自启：默认开启时 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `QuickLaunch` 指向当前 exe，关闭后移除
-- [ ] `cargo test --release` 全部通过（当前 62 项）
+- [ ] `cargo test --release` 全部通过（当前 64 项）
 - [ ] 本地门禁 `pwsh tools/check-local.ps1` 通过
 - [ ] 在线更新：zip 已上传 Release，`latest.json` 已推送，`--check-update` 返回预期退出码
 - [ ] 真实升级验证：升级后版本号正确、`state.json`/`icons/` 哈希不变、`update/apply.log` 记录成功

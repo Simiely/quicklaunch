@@ -1306,29 +1306,71 @@ unsafe fn resolve_lnk(path: &PathBuf) -> Option<(String, String, String)> {
     out
 }
 
-fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize) {
+const SHORTCUT_SCAN_MAX_DEPTH: usize = 3;
+const SHORTCUT_SCAN_MAX_ENTRIES: usize = 20_000;
+const SHORTCUT_SCAN_MAX_FACTS: usize = 2_000;
+const SHORTCUT_SCAN_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "site-packages",
+];
+
+struct ScanBudget {
+    visited: usize,
+    max_visited: usize,
+    max_facts: usize,
+}
+
+impl ScanBudget {
+    fn exhausted(&self, facts: usize) -> bool {
+        self.visited >= self.max_visited || facts >= self.max_facts
+    }
+}
+
+fn skip_scan_dir(name: &str) -> bool {
+    SHORTCUT_SCAN_SKIP_DIRS
+        .iter()
+        .any(|d| name.eq_ignore_ascii_case(d))
+}
+
+fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize, budget: &mut ScanBudget) {
     use std::os::windows::fs::MetadataExt;
-    // 防御异常目录树/符号链接循环，避免扫描把启动或设置保存卡死。
-    if depth > 10 {
+    // 附加目录可能指向文档/项目等大目录：限制递归深度、全局检查条目数与结果数，
+    // 并跳过隐藏/系统/重解析点与依赖/构建目录，保证启动和保存都不会被扫描拖死。
+    if depth > SHORTCUT_SCAN_MAX_DEPTH || budget.exhausted(out.len()) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if budget.exhausted(out.len()) {
+            break;
+        }
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        budget.visited += 1;
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        // 不跟随 symlink / junction / 其它 reparse point，防止目录环、越权目录或跨盘扫描。
-        let is_reparse = std::fs::symlink_metadata(&path)
-            .map(|m| m.file_attributes() & 0x400 != 0)
-            .unwrap_or(true);
-        if is_reparse || ft.is_symlink() {
+        let attrs = meta.file_attributes();
+        // 不跟随 symlink / junction / 其它 reparse point（0x400）；隐藏（0x2）与系统（0x4）
+        // 条目也不纳入扫描，避免把依赖缓存、版本库元数据等当成快捷方式。
+        if attrs & (0x400 | 0x2 | 0x4) != 0 {
             continue;
         }
-        if ft.is_dir() {
-            walk(&path, out, depth + 1);
+        if meta.is_dir() {
+            let skip = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(skip_scan_dir)
+                .unwrap_or(false);
+            if !skip {
+                walk(&path, out, depth + 1, budget);
+            }
             continue;
         }
         let ext = path
@@ -1403,11 +1445,19 @@ pub fn scan_shortcuts(roots: &[PathBuf], start_menu: bool, desktop: bool) -> Vec
     dirs.extend(roots.iter().cloned());
 
     let mut facts = Vec::new();
+    let mut budget = ScanBudget {
+        visited: 0,
+        max_visited: SHORTCUT_SCAN_MAX_ENTRIES,
+        max_facts: SHORTCUT_SCAN_MAX_FACTS,
+    };
     // IShellLinkW/IPersistFile 需要 COM；若调用线程已初始化（S_FALSE）则配对 CoUninitialize。
     let com_hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     for dir in dirs {
+        if budget.exhausted(facts.len()) {
+            break;
+        }
         // 根目录本身可能不可读或重复；按目录完整路径去重，避免用户重复添加同一目录。
-        walk(&dir, &mut facts, 0);
+        walk(&dir, &mut facts, 0, &mut budget);
     }
     if com_hr >= 0 {
         unsafe { CoUninitialize() };
@@ -8335,7 +8385,7 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
         st.desktop,
     );
     st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 358.0);
-    st_row_text(hdc, dpi, 240.0, 366.0, 390.0, "附加扫描目录", "同时扫描目录及其子目录中的 .lnk / .exe");
+    st_row_text(hdc, dpi, 240.0, 366.0, 390.0, "附加扫描目录", "扫描最多 3 层子目录内的 .lnk / .exe，跳过隐藏/依赖目录");
     st_btn(hdc, dpi, st_folder_remove_rect(dpi), "移除选中", 0);
     st_btn(hdc, dpi, st_folder_add_rect(dpi), "添加目录", 0);
     let fl = st_folder_list_rect(sw, dpi);
@@ -12958,6 +13008,61 @@ mod tests {
             assert!(btns.reveal.is_none());
             assert!(btns.open.right <= btns.copy.left, "dpi={dpi} 普通模式打开与复制重叠");
         }
+    }
+
+    #[test]
+    fn walk_bounds_depth_and_skips_dependency_dirs() {
+        let root = std::env::temp_dir().join(format!("ql_scan_depth_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [
+            "top.exe",
+            r"a\b\c\leaf.exe",
+            r"a\b\c\d\deep.exe",
+            r"node_modules\pkg\dep.exe",
+            r".git\git.exe",
+            r"venv\Scripts\tool.exe",
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+        let mut out = Vec::new();
+        let mut budget = ScanBudget {
+            visited: 0,
+            max_visited: SHORTCUT_SCAN_MAX_ENTRIES,
+            max_facts: SHORTCUT_SCAN_MAX_FACTS,
+        };
+        walk(&root, &mut out, 0, &mut budget);
+        let names: Vec<&str> = out.iter().map(|(_, f)| f.name.as_str()).collect();
+        assert!(names.contains(&"top"));
+        assert!(names.contains(&"leaf"));
+        assert!(!names.contains(&"deep"));
+        assert!(!names.contains(&"dep"));
+        assert!(!names.contains(&"git"));
+        assert!(!names.contains(&"tool"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_respects_entry_and_fact_budgets() {
+        let root = std::env::temp_dir().join(format!("ql_scan_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..8 {
+            std::fs::write(root.join(format!("app{i}.exe")), b"").unwrap();
+        }
+        let mut out = Vec::new();
+        let mut entry_budget = ScanBudget { visited: 0, max_visited: 3, max_facts: 100 };
+        walk(&root, &mut out, 0, &mut entry_budget);
+        assert_eq!(entry_budget.visited, 3);
+        assert_eq!(out.len(), 3);
+
+        let mut out = Vec::new();
+        let mut fact_budget = ScanBudget { visited: 0, max_visited: 100, max_facts: 2 };
+        walk(&root, &mut out, 0, &mut fact_budget);
+        assert_eq!(out.len(), 2);
+        assert!(fact_budget.visited <= 3);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
