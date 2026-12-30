@@ -2,6 +2,12 @@
 
 本项目从 v0.2.5 起按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录；版本号与 `Cargo.toml` 一致。
 
+## v0.3.1 — 2026-12-30
+
+### 验证
+
+- **在线更新端到端验证版**：仅版本号递增，用于验证 v0.3.0 → v0.3.1 的清单读取、HTTPS 下载、大小与 SHA-256 校验、独立助手替换、`--update-ready` 握手，以及 `state.json` / `icons/` 不受影响。
+
 ## v0.3.0 — 2026-12-30
 
 ### 新增
