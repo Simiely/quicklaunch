@@ -1,6 +1,6 @@
 [package]
 name = "quicklaunch"
-version = "0.2.11"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Simiely/quicklaunch"
@@ -13,11 +13,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+# 在线更新：只用于手动触发的下载校验与解压，无常驻线程/连接。
+sha2 = "0.10"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Console",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",

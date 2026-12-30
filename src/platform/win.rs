@@ -16,6 +16,7 @@ use crate::config::{
     MAX_RESULTS_LIMIT,
 };
 use crate::repository::{AppState, Repository};
+use crate::updater::{self, UpdateInfo};
 use crate::platform::everything;
 use crate::web;
 use crate::platform::winres::{
@@ -159,6 +160,9 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_APP_ICON: u32 = WM_APP + 2;
 const WM_APP_SEARCH_RESULTS: u32 = WM_APP + 3;
 const WM_APP_PREVIEW: u32 = WM_APP + 4;
+const WM_APP_UPDATE: u32 = WM_APP + 5;
+/// 设置页完成更新助手启动后，请求主窗口正常销毁并退出消息循环（清理托盘与设置窗）。
+const WM_APP_QUIT_FOR_UPDATE: u32 = WM_APP + 6;
 const TIMER_FILE_RETRY: usize = 2;
 const TIMER_PREVIEW: usize = 3;
 const TIMER_FILE_SEARCH: usize = 4;
@@ -5732,9 +5736,49 @@ const SET_URL_LIST: i32 = 2102;
 const SET_EVERYTHING_PATH_EDIT: i32 = 2103;
 const SET_ARKE_PATH_EDIT: i32 = 2104;
 const SET_GLASS_TINT_EDIT: i32 = 3013;
-const SET_PAGE_COUNT: usize = 4;
-const SET_NAV_TITLES: [&str; SET_PAGE_COUNT] = ["基本设置", "网址书签", "Agent 与网页", "本地搜索"];
+const SET_PAGE_COUNT: usize = 5;
+const SET_NAV_TITLES: [&str; SET_PAGE_COUNT] = [
+    "基本设置",
+    "网址书签",
+    "Agent 与网页",
+    "本地搜索",
+    "关于与更新",
+];
 const SET_MOD_LABELS: [&str; 4] = ["Win", "Alt", "Ctrl", "Shift"];
+
+/// 设置页「关于与更新」的界面状态；后台检查/下载线程只通过 WM_APP_UPDATE 回投结果。
+#[derive(Clone)]
+enum UpdUi {
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+    },
+    Available {
+        info: UpdateInfo,
+    },
+    Downloading {
+        info: UpdateInfo,
+        done: u64,
+        total: u64,
+    },
+    Ready {
+        info: UpdateInfo,
+    },
+    Installing {
+        info: UpdateInfo,
+    },
+    Error {
+        message: String,
+        info: Option<UpdateInfo>,
+    },
+}
+
+enum UpdateEvent {
+    CheckDone(Result<updater::CheckOutcome, String>),
+    /// 下载暂存结果；第二个字段是发起下载时的版本信息，失败后重试仍可用。
+    Staged(Result<UpdateInfo, String>, UpdateInfo),
+}
 
 struct SettingsState {
     main_hwnd: HWND,
@@ -5791,6 +5835,9 @@ struct SettingsState {
     arke_path: String,
     e_everything_path: HWND,
     e_arke_path: HWND,
+    // 关于与更新页（不参与设置保存）
+    update: UpdUi,
+    update_cancel: Option<Arc<AtomicBool>>,
 }
 
 fn ql_data_dir() -> PathBuf {
@@ -6035,7 +6082,8 @@ fn st_page_bottom_logical(page: usize) -> f32 {
         0 => 748.0,
         1 => 580.0,
         2 => 478.0,
-        _ => 874.0,
+        3 => 874.0,
+        _ => 560.0,
     }
 }
 
@@ -6280,6 +6328,20 @@ fn st_search_path_edit_rect(sw: i32, dpi: u32, row: usize) -> RECT {
     )
 }
 
+// —— 关于与更新页 ——
+fn st_update_check_rect(dpi: u32) -> RECT {
+    st_logical_rect(754.0, 132.0, 104.0, 36.0, dpi)
+}
+fn st_update_manual_rect(dpi: u32) -> RECT {
+    st_logical_rect(630.0, 388.0, 100.0, 36.0, dpi)
+}
+fn st_update_primary_rect(dpi: u32) -> RECT {
+    st_logical_rect(738.0, 388.0, 120.0, 36.0, dpi)
+}
+fn st_update_progress_rect(dpi: u32) -> RECT {
+    st_logical_rect(240.0, 364.0, 616.0, 6.0, dpi)
+}
+
 unsafe fn get_text(hwnd: HWND) -> String {
     let len = GetWindowTextLengthW(hwnd);
     if len <= 0 {
@@ -6329,6 +6391,10 @@ unsafe fn st_btn(hdc: HDC, dpi: u32, r: RECT, label: &str, kind: u8) {
         3 => {
             ui_stroke_round(hdc, r, radius, BRUSH_BTN, PEN_CARD_BORDER);
             (FONT_LIST, COLOR_ERR)
+        }
+        4 => {
+            ui_stroke_round(hdc, r, radius, BRUSH_BTN, PEN_CARD_BORDER);
+            (FONT_LIST, COLOR_TEXT3)
         }
         _ => {
             ui_stroke_round(hdc, r, radius, BRUSH_BTN, PEN_CARD_BORDER);
@@ -6540,11 +6606,21 @@ unsafe fn st_nav_icon(hdc: HDC, dpi: u32, page: usize, x: i32, y: i32, active: b
                 FillRect(hdc, &st_rc(x + p(10.0), y + p(7.0), x + p(10.0) + dot, y + p(7.0) + dot), brush as HBRUSH);
             }
         }
-        _ => {
+        3 => {
             // 放大镜
             Ellipse(hdc, x + p(1.0), y + p(1.0), x + p(11.0), y + p(11.0));
             MoveToEx(hdc, x + p(10.0), y + p(10.0), ptr::null_mut());
             LineTo(hdc, x + p(15.0), y + p(15.0));
+        }
+        _ => {
+            // 更新：环形箭头
+            Ellipse(hdc, x + p(1.0), y + p(1.0), x + p(14.5), y + p(14.5));
+            MoveToEx(hdc, x + p(7.5), y + p(11.0), ptr::null_mut());
+            LineTo(hdc, x + p(7.5), y + p(4.5));
+            MoveToEx(hdc, x + p(7.5), y + p(4.5), ptr::null_mut());
+            LineTo(hdc, x + p(4.5), y + p(7.5));
+            MoveToEx(hdc, x + p(7.5), y + p(4.5), ptr::null_mut());
+            LineTo(hdc, x + p(10.5), y + p(7.5));
         }
     }
     SelectObject(hdc, old_brush);
@@ -6961,6 +7037,8 @@ unsafe fn open_settings(main_hwnd: HWND) {
         arke_path: cfg.search.arke_path.clone(),
         e_everything_path: ptr::null_mut(),
         e_arke_path: ptr::null_mut(),
+        update: UpdUi::Idle,
+        update_cancel: None,
     });
     let key_text = cfg.hotkey.key.clone();
     let max_text = cfg.search.max_results.to_string();
@@ -7416,6 +7494,7 @@ const SET_PAGE_SUBTITLES: [&str; SET_PAGE_COUNT] = [
     "维护常用网址及标签、备注",
     "MCP 接入、本地管理网页与数据目录",
     "检索后端、启动行为、路径与文件排序",
+    "版本信息、手动检查与在线更新",
 ];
 
 fn st_file_sort_label(sort: FileSort) -> &'static str {
@@ -8251,6 +8330,217 @@ unsafe fn st_draw_page_search(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
     );
 }
 
+unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
+    let swl = sw as f32 / dpi_scale(dpi);
+    let card_w = (swl - 224.0 - ST_CONTENT_PAD).max(360.0);
+    st_section_label(hdc, dpi, "当前版本", 224.0, 92.0);
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 112.0, card_w, 96.0, dpi));
+    let mut title = st_logical_rect(240.0, 126.0, 480.0, 24.0, dpi);
+    st_text(
+        hdc,
+        FONT_LIST,
+        COLOR_TEXT,
+        &format!("当前版本 v{}", env!("CARGO_PKG_VERSION")),
+        &mut title,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+    let mut sub = st_logical_rect(240.0, 153.0, 480.0, 18.0, dpi);
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        "Windows x64 · 便携单文件 · 启动时不联网",
+        &mut sub,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+
+    let (check_label, check_kind) = match &st.update {
+        UpdUi::Checking => ("检查中…", 4),
+        UpdUi::Downloading { .. } => ("下载中…", 4),
+        UpdUi::Ready { .. } | UpdUi::Installing { .. } => ("检查更新", 4),
+        _ => ("检查更新", 0),
+    };
+    st_btn(hdc, dpi, st_update_check_rect(dpi), check_label, check_kind);
+
+    st_section_label(hdc, dpi, "更新状态", 224.0, 232.0);
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 252.0, card_w, 188.0, dpi));
+    let (
+        status_title,
+        title_color,
+        detail,
+        meta,
+        progress,
+        primary,
+        show_manual,
+    ): (String, u32, String, String, Option<u64>, Option<&'static str>, bool) =
+        match &st.update {
+            UpdUi::Idle => (
+                "尚未检查更新".to_string(),
+                COLOR_TEXT,
+                "点击右上角「检查更新」获取最新版本信息。即使不检查，也可以手动下载新版覆盖。".to_string(),
+                format!("更新源：Simiely/app-releases · 当前 v{}", env!("CARGO_PKG_VERSION")),
+                None,
+                None,
+                true,
+            ),
+            UpdUi::Checking => (
+                "正在检查更新…".to_string(),
+                COLOR_TEXT,
+                "正在连接更新服务器并读取版本清单，通常几秒内完成。".to_string(),
+                "若网络不可用，可稍后重试或使用「手动下载」".to_string(),
+                None,
+                None,
+                true,
+            ),
+            UpdUi::UpToDate { latest } => (
+                "当前已是最新版本".to_string(),
+                COLOR_OK,
+                "已检查更新清单，无需更新。".to_string(),
+                format!(
+                    "清单版本 v{latest} · 已与当前 v{} 按数字分段比较",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                None,
+                None,
+                true,
+            ),
+            UpdUi::Available { info } => {
+                let notes = if info.notes.is_empty() {
+                    "本次更新包含问题修复与改进。".to_string()
+                } else {
+                    updater::clip_notes(&info.notes, 140)
+                };
+                (
+                    format!("发现新版本 v{}", info.version),
+                    COLOR_TEXT,
+                    notes,
+                    format!(
+                        "安装包 {} · 发布于 {}",
+                        updater::human_size(info.size),
+                        updater::format_pub_date(&info.pub_date)
+                    ),
+                    None,
+                    Some("下载并安装"),
+                    true,
+                )
+            }
+            UpdUi::Downloading { info, done, total } => {
+                let total = if *total > 0 { *total } else { info.size };
+                let pct = if total > 0 {
+                    done.saturating_mul(100) / total
+                } else {
+                    0
+                }
+                .min(100);
+                (
+                    format!("正在下载 v{}", info.version),
+                    COLOR_TEXT,
+                    "下载完成后会校验大小与 SHA-256，再解压暂存；不会改动 state.json 与 icons/。"
+                        .to_string(),
+                    format!(
+                        "{} / {} · {}%",
+                        updater::human_size(*done),
+                        updater::human_size(total),
+                        pct
+                    ),
+                    Some(pct),
+                    None,
+                    false,
+                )
+            }
+            UpdUi::Ready { info } => (
+                format!("v{} 已下载并通过校验", info.version),
+                COLOR_OK,
+                "点击「立即重启并更新」：程序会退出并替换 quicklaunch.exe，随后自动启动新版；新版本未就绪会自动回滚。".to_string(),
+                format!(
+                    "安装包 {} · 发布于 {} · SHA-256 已校验",
+                    updater::human_size(info.size),
+                    updater::format_pub_date(&info.pub_date)
+                ),
+                None,
+                Some("立即重启并更新"),
+                true,
+            ),
+            UpdUi::Installing { info } => (
+                "正在重启并更新…".to_string(),
+                COLOR_TEXT,
+                "更新助手已启动，正在等待当前程序退出并替换文件。".to_string(),
+                format!("目标版本 v{} · 请稍候", info.version),
+                None,
+                None,
+                false,
+            ),
+            UpdUi::Error { message, info } => (
+                "更新未完成".to_string(),
+                COLOR_ERR,
+                updater::clip_notes(message, 160),
+                match info {
+                    Some(i) => format!("版本 v{} · 可重试，或使用「手动下载」", i.version),
+                    None => "可重试检查，或使用「手动下载」".to_string(),
+                },
+                None,
+                Some("重试"),
+                true,
+            ),
+        };
+
+    let mut st_title = st_logical_rect(240.0, 268.0, 600.0, 24.0, dpi);
+    st_text(
+        hdc,
+        FONT_LIST,
+        title_color,
+        &status_title,
+        &mut st_title,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    let mut st_detail = st_logical_rect(240.0, 295.0, 616.0, 46.0, dpi);
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT2,
+        &detail,
+        &mut st_detail,
+        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
+    );
+    let mut st_meta = st_logical_rect(240.0, 344.0, 616.0, 18.0, dpi);
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        &meta,
+        &mut st_meta,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if let Some(pct) = progress {
+        let track = st_update_progress_rect(dpi);
+        ui_fill_round(hdc, track, px(dpi, 3.0), BRUSH_SEG_ACTIVE);
+        if pct > 0 {
+            let full_w = (track.right - track.left).max(1);
+            let w = ((full_w as u64 * pct / 100) as i32).max(px(dpi, 6.0)).min(full_w);
+            let fill = st_rc(track.left, track.top, track.left + w, track.bottom);
+            ui_fill_round(hdc, fill, px(dpi, 3.0), BRUSH_ACCENT);
+        }
+    }
+    if show_manual {
+        st_btn(hdc, dpi, st_update_manual_rect(dpi), "手动下载", 0);
+    }
+    if let Some(label) = primary {
+        st_btn(hdc, dpi, st_update_primary_rect(dpi), label, 1);
+    }
+
+    st_section_label(hdc, dpi, "说明", 224.0, 448.0);
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 468.0, card_w, 76.0, dpi));
+    let mut info = st_logical_rect(240.0, 480.0, 616.0, 52.0, dpi);
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        "启动时不联网，仅手动检查更新。安装包会校验大小与 SHA-256，只替换 quicklaunch.exe，\n不改动 state.json、icons/ 与配置；新版本启动握手失败会自动回滚旧版本。",
+        &mut info,
+        DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
+    );
+}
+
 unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u32) {
     let saved = SaveDC(hdc);
     let (vt, vb) = st_content_viewport(sh, dpi);
@@ -8260,9 +8550,166 @@ unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, d
         0 => st_draw_page_general(hdc, st, sw, dpi),
         1 => st_draw_page_urls(hdc, st, sw, dpi),
         2 => st_draw_page_agent(hdc, st, sw, dpi),
-        _ => st_draw_page_search(hdc, st, sw, dpi),
+        3 => st_draw_page_search(hdc, st, sw, dpi),
+        _ => st_draw_page_update(hdc, st, sw, dpi),
     }
     RestoreDC(hdc, saved);
+}
+
+fn post_update_event(hwnd_val: isize, ev: UpdateEvent) {
+    let ptr = Box::into_raw(Box::new(ev));
+    let ok = unsafe { PostMessageW(hwnd_val as HWND, WM_APP_UPDATE, 1, ptr as isize) };
+    if ok == 0 {
+        // 窗口已销毁/消息投递失败：回收堆对象，避免泄漏。
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+fn apply_update_event(st: &mut SettingsState, ev: UpdateEvent) {
+    match ev {
+        UpdateEvent::CheckDone(Ok(out)) => {
+            st.update = match out.info {
+                Some(info) => UpdUi::Available { info },
+                None => UpdUi::UpToDate {
+                    latest: out.latest_version,
+                },
+            };
+        }
+        UpdateEvent::CheckDone(Err(e)) => {
+            st.update = UpdUi::Error {
+                message: e,
+                info: None,
+            };
+        }
+        UpdateEvent::Staged(Ok(info), _) => {
+            st.update = UpdUi::Ready { info };
+        }
+        UpdateEvent::Staged(Err(e), info) => {
+            st.update = UpdUi::Error {
+                message: e,
+                info: Some(info),
+            };
+        }
+    }
+    st.update_cancel = None;
+}
+
+/// 手动检查更新：后台线程拉清单，不占用 UI 线程。
+unsafe fn settings_start_check_update(hwnd: HWND, st: &mut SettingsState) {
+    if matches!(
+        st.update,
+        UpdUi::Checking | UpdUi::Downloading { .. } | UpdUi::Installing { .. }
+    ) {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.update_cancel = Some(cancel.clone());
+    st.update = UpdUi::Checking;
+    InvalidateRect(hwnd, ptr::null(), 0);
+    let hwnd_val = hwnd as isize;
+    std::thread::spawn(move || {
+        let res = updater::check_for_update(&cancel);
+        post_update_event(hwnd_val, UpdateEvent::CheckDone(res));
+    });
+}
+
+/// 后台下载更新包到暂存目录并校验；完成后切到 Ready，由用户确认后才重启替换。
+unsafe fn settings_start_download_update(hwnd: HWND, st: &mut SettingsState, info: UpdateInfo) {
+    if matches!(
+        st.update,
+        UpdUi::Checking
+            | UpdUi::Downloading { .. }
+            | UpdUi::Installing { .. }
+            | UpdUi::Ready { .. }
+    ) {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.update_cancel = Some(cancel.clone());
+    st.update = UpdUi::Downloading {
+        info: info.clone(),
+        done: 0,
+        total: info.size,
+    };
+    InvalidateRect(hwnd, ptr::null(), 0);
+    let hwnd_val = hwnd as isize;
+    let app_dir = ql_data_dir();
+    std::thread::spawn(move || {
+        let info_for_event = info.clone();
+        let res = updater::download_and_stage(&info, &app_dir, &cancel, &mut |done, total| {
+            let pct = if total > 0 {
+                (done.saturating_mul(100) / total).min(100) as isize
+            } else {
+                0
+            };
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_APP_UPDATE, 0, pct);
+            }
+        });
+        let ev = match res {
+            Ok(_) => UpdateEvent::Staged(Ok(info_for_event.clone()), info_for_event),
+            Err(e) => UpdateEvent::Staged(Err(e), info_for_event),
+        };
+        post_update_event(hwnd_val, ev);
+    });
+}
+
+/// 用户确认安装：复制当前 exe 为隐藏助手并启动，随后退出当前进程让助手替换文件并重启。
+unsafe fn settings_install_update(hwnd: HWND, st: &mut SettingsState) {
+    let UpdUi::Ready { info } = st.update.clone() else {
+        return;
+    };
+    let fail = |st: &mut SettingsState, msg: String| {
+        st.update = UpdUi::Error {
+            message: msg,
+            info: Some(info.clone()),
+        };
+        st.update_cancel = None;
+        InvalidateRect(hwnd, ptr::null(), 0);
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            fail(st, format!("读取当前程序路径失败：{e}"));
+            return;
+        }
+    };
+    let Some(app_dir) = exe.parent().map(Path::to_path_buf) else {
+        fail(st, "读取当前程序目录失败".to_string());
+        return;
+    };
+    let staged = updater::staged_exe_path(&app_dir);
+    if !staged.is_file() {
+        fail(st, "暂存的更新程序不存在，请重新下载".to_string());
+        return;
+    }
+    let pid = std::process::id();
+    let token = updater::make_token(pid);
+    let helper = match updater::prepare_apply_helper(&app_dir, pid) {
+        Ok(p) => p,
+        Err(e) => {
+            fail(st, e);
+            return;
+        }
+    };
+    if let Err(e) = updater::spawn_apply_helper(&helper, pid, &exe, &staged, &token) {
+        fail(st, e);
+        return;
+    }
+    st.update = UpdUi::Installing { info };
+    st.update_cancel = None;
+    InvalidateRect(hwnd, ptr::null(), 0);
+    UpdateWindow(hwnd);
+    // 交给主窗口走正常销毁路径（销毁设置窗、移除托盘、退出消息循环）；
+    // 助手等待本进程 PID 退出后再替换 exe 并启动新版。
+    let main = (*st).main_hwnd;
+    if !main.is_null() {
+        PostMessageW(main, WM_APP_QUIT_FOR_UPDATE, 0, 0);
+    } else {
+        PostQuitMessage(0);
+    }
 }
 
 /// FFI 边界：设置窗口过程 panic 不得穿过 extern "system" 边界，捕获后退回默认处理并重绘。
@@ -8564,6 +9011,53 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
+                4 => {
+                    let check_enabled = !matches!(
+                        (*st).update,
+                        UpdUi::Checking
+                            | UpdUi::Downloading { .. }
+                            | UpdUi::Ready { .. }
+                            | UpdUi::Installing { .. }
+                    );
+                    if hitp(&st_update_check_rect(dpi)) {
+                        if check_enabled {
+                            settings_start_check_update(hwnd, &mut *st);
+                        }
+                        return 0;
+                    }
+                    if hitp(&st_update_manual_rect(dpi)) {
+                        if !matches!((*st).update, UpdUi::Installing { .. }) {
+                            match launch(updater::RELEASES_URL, EntryKind::Url) {
+                                Ok(()) => st_set_status(
+                                    &mut *st,
+                                    hwnd,
+                                    "已在浏览器打开手动下载页面",
+                                    false,
+                                ),
+                                Err(e) => st_set_status(&mut *st, hwnd, &e, true),
+                            }
+                        }
+                        return 0;
+                    }
+                    if hitp(&st_update_primary_rect(dpi)) {
+                        match (*st).update.clone() {
+                            UpdUi::Available { info } => {
+                                settings_start_download_update(hwnd, &mut *st, info);
+                            }
+                            UpdUi::Ready { .. } => {
+                                settings_install_update(hwnd, &mut *st);
+                            }
+                            UpdUi::Error { info, .. } => match info {
+                                Some(info) => {
+                                    settings_start_download_update(hwnd, &mut *st, info);
+                                }
+                                None => settings_start_check_update(hwnd, &mut *st),
+                            },
+                            _ => {}
+                        }
+                        return 0;
+                    }
+                }
                 _ => {}
             }
             0
@@ -8574,6 +9068,9 @@ unsafe extern "system" fn settings_wnd_proc_inner(
             if !st.is_null() {
                 // 未保存就关闭（取消/右上角 ×）：把预览过的窗口模糊效果与主题色回滚到已保存方案
                 let stv = &*st;
+                if let Some(c) = &stv.update_cancel {
+                    c.store(true, Ordering::Relaxed);
+                }
                 if stv.glass != stv.saved_glass || stv.glass_tint != stv.saved_glass_tint {
                     apply_glass_mode(hwnd, GlassMode::None, 0);
                     let app = APP_PTR as *mut App;
@@ -8772,6 +9269,25 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APP_UPDATE => {
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() {
+                if wparam == 0 {
+                    // 下载进度：lparam 为 0..100 百分比。
+                    let pct = (lparam as i64).clamp(0, 100) as u64;
+                    if let UpdUi::Downloading { info, done, total } = &mut (*st).update {
+                        let t = if *total > 0 { *total } else { info.size };
+                        *total = t;
+                        *done = t.saturating_mul(pct) / 100;
+                    }
+                } else if wparam == 1 && lparam != 0 {
+                    let ev = *Box::from_raw(lparam as *mut UpdateEvent);
+                    apply_update_event(&mut *st, ev);
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
         }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
@@ -11251,6 +11767,10 @@ unsafe extern "system" fn wnd_proc_inner(
         WM_APP_PREVIEW => {
             defer_idle_trim(hwnd);
             handle_preview_result(lparam);
+            0
+        }
+        WM_APP_QUIT_FOR_UPDATE => {
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {

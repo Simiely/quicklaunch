@@ -13,7 +13,7 @@
 
 ### how-to
 
-- [构建、测试与发布](./docs/release.md) — QuickLaunch 的本地构建、测试、本地门禁和 Windows 发布部署步骤。
+- [构建、测试与发布](./docs/release.md) — QuickLaunch 的本地构建、测试、本地门禁、Windows 发布部署与在线更新发布步骤。
 - [QuickLaunch 使用指南](./docs/usage.md) — 热键、应用与网址模式、本地文件双后端、排序、详情预览和设置窗口的使用说明。
 
 ### reference

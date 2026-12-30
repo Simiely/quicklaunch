@@ -14,6 +14,7 @@ mod platform;
 mod provider;
 mod repository;
 mod ui;
+mod updater;
 mod web;
 
 use core::provider::collect_all;
@@ -57,8 +58,28 @@ fn report_error(message: &str) {
 }
 
 fn run_main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    // 更新助手：独立副本在旧进程退出后替换 exe 并启动新版，不进入启动器主流程。
+    if args.get(1).map(String::as_str) == Some("--apply-update") {
+        return updater::run_apply_helper_cli(&args);
+    }
+    // 新版首次启动握手：尽量早写就绪标记，帮助更新助手确认替换成功；随后正常启动。
+    let mut update_ready_start = false;
+    if let Some(pos) = args.iter().position(|a| a == "--update-ready") {
+        if let Some(token) = args.get(pos + 1) {
+            let _ = updater::write_ready_marker(token);
+            update_ready_start = true;
+        }
+    }
+    if args.get(1).map(String::as_str) == Some("--check-update") {
+        std::process::exit(updater::cli_check_update());
+    }
+    if !update_ready_start {
+        updater::cleanup_update_artifacts();
+    }
+
     // `quicklaunch mcp` 进入标准 MCP stdio 服务；其余参数走启动器本体。
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
+    if args.get(1).map(String::as_str) == Some("mcp") {
         return mcp::serve();
     }
 

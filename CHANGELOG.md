@@ -2,6 +2,19 @@
 
 本项目从 v0.2.5 起按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录；版本号与 `Cargo.toml` 一致。
 
+## v0.3.0 — 2026-12-30
+
+### 新增
+
+- **在线更新**：设置窗口新增第 5 页「关于与更新」，手动「检查更新」读取 `Simiely/app-releases` schema 2 清单（固定 `quicklaunch/latest.json`），后台线程通过 Windows 原生 WinHTTP 下载 Release 资产并校验大小与 SHA-256，再解压暂存；「立即重启并更新」会复制独立助手进程完成替换，失败自动回滚，结果写入 `update/apply.log`。
+- **安全与边界**：启动不联网；清单只接受 HTTPS 地址、`app=quicklaunch`、`windows-x86_64`、`variant=onefile-zip` 和合法的 64 位 SHA-256；只允许 zip 根目录存在 `quicklaunch.exe`，拒绝额外文件与 zip-slip；更新只替换 exe，不触碰 `state.json`、`icons/` 与配置；程序目录不可写时给出错误与「手动下载」入口。
+- **发布与 CLI**：新增 `tools/make-release-package.ps1`、`tools/make-manifest.py`；`quicklaunch --check-update` 返回 0 最新 / 3 有新版本 / 1 失败；`--apply-update` 为替换助手入口，`--update-ready <token>` 为新版本启动握手。
+
+### 验证
+
+- 单元测试覆盖版本数字分段比较、schema 2 清单校验、HTTPS 过滤镜像、zip 仅允许根目录 `quicklaunch.exe` 等（`cargo test --release` 58 项通过）。
+- 开发机完成更新包生成、真实下载校验与替换流程验证；4070S 部署 v0.3.0 作为可更新基线，再通过 v0.3.1 实测升级（详见验证记录）。
+
 ## v0.2.11 — 2026-12-30
 
 ### 修复
