@@ -105,9 +105,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, SHGetFileInfoW, SHGetFolderPathW, SHBrowseForFolderW,
-    SHGetPathFromIDListW, BROWSEINFOW, CSIDL_COMMON_DESKTOPDIRECTORY,
+    SHGetPathFromIDListW, SHGetImageList, BROWSEINFOW, CSIDL_COMMON_DESKTOPDIRECTORY,
     CSIDL_COMMON_PROGRAMS, CSIDL_DESKTOP, CSIDL_PROGRAMS, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+    NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, CallWindowProcW, CopyIcon, DestroyIcon, CreateIconFromResourceEx,
@@ -2334,27 +2335,110 @@ fn fetch_favicon_blocking(url: &str, host: &str) -> bool {
     ok
 }
 
-/// 网址默认图标：站点没有 favicon、拉取中或拉取失败时显示内嵌地球图标；
-/// 内嵌资源加载失败才回退到系统 .url 关联图标。
-unsafe fn default_url_icon() -> isize {
-    let icon = load_icon_from_ico_sized(DEFAULT_URL_ICON_BYTES, 32);
-    if icon != 0 {
-        return icon;
+/// SHGetImageList 返回的 IImageList 前 11 个虚表槽位（IUnknown + 直到 GetIcon）。
+/// windows-sys 0.59 未生成 COM 接口定义，这里只需调用 GetIcon/Release，按 SDK 顺序声明最小前缀。
+#[repr(C)]
+struct IImageListVtblHead {
+    query_interface: usize,
+    add_ref: usize,
+    release: usize,
+    add: usize,
+    replace_icon: usize,
+    set_overlay_image: usize,
+    replace: usize,
+    add_masked: usize,
+    draw: usize,
+    remove: usize,
+    get_icon: usize,
+}
+
+const IID_IIMAGELIST: windows_sys::core::GUID = windows_sys::core::GUID {
+    data1: 0x46eb_5926,
+    data2: 0x582e,
+    data3: 0x4017,
+    data4: [0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50],
+};
+const ILD_TRANSPARENT: u32 = 0x0000_0001;
+
+/// 从系统 Shell 图像列表的指定尺寸档位（如 SHIL_EXTRALARGE=48px）取出图标。
+unsafe fn shell_image_list_icon(index: i32, shil: i32) -> isize {
+    if index < 0 {
+        return 0;
     }
-    let mut sfi: SHFILEINFOW = zeroed();
-    let fake = wide("quicklaunch\\site.url");
-    let ok = SHGetFileInfoW(
-        fake.as_ptr(),
-        0x80, // FILE_ATTRIBUTE_NORMAL
-        &mut sfi,
-        std::mem::size_of::<SHFILEINFOW>() as u32,
-        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-    );
-    if ok != 0 && !sfi.hIcon.is_null() {
-        sfi.hIcon as isize
+    let mut obj: *mut std::ffi::c_void = ptr::null_mut();
+    let hr = SHGetImageList(shil, &IID_IIMAGELIST, &mut obj);
+    if hr < 0 || obj.is_null() {
+        return 0;
+    }
+    let vtbl = *(obj as *const *const IImageListVtblHead);
+    if vtbl.is_null() {
+        return 0;
+    }
+    let get_icon: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        i32,
+        u32,
+        *mut isize,
+    ) -> i32 = std::mem::transmute((*vtbl).get_icon);
+    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        std::mem::transmute((*vtbl).release);
+    let mut hicon: isize = 0;
+    let hr2 = get_icon(obj, index, ILD_TRANSPARENT, &mut hicon);
+    release(obj);
+    if hr2 >= 0 {
+        hicon
     } else {
         0
     }
+}
+
+/// 取 Shell 图标：优先 48px 的 extra-large 图像列表，结果列表/预览在 2x 超采样下按 40/48px 绘制，
+/// 不再把 16px 小图标放大 2.5 倍导致发糊；失败时依次回退 32px large 与 16px small。
+unsafe fn shell_icon_for_target(target: &str, attrs: u32, use_attrs: bool) -> isize {
+    let w = wide(target);
+    let attrs_flag = if use_attrs {
+        SHGFI_USEFILEATTRIBUTES
+    } else {
+        0
+    };
+    let mut sfi: SHFILEINFOW = zeroed();
+    let ok = SHGetFileInfoW(
+        w.as_ptr(),
+        attrs,
+        &mut sfi,
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_SYSICONINDEX | attrs_flag,
+    );
+    if ok != 0 {
+        let h = shell_image_list_icon(sfi.iIcon, SHIL_EXTRALARGE as i32);
+        if h != 0 {
+            return h;
+        }
+    }
+    for mode in [SHGFI_LARGEICON, SHGFI_SMALLICON] {
+        let mut sfi: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(
+            w.as_ptr(),
+            attrs,
+            &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | mode | attrs_flag,
+        );
+        if ok != 0 && !sfi.hIcon.is_null() {
+            return sfi.hIcon as isize;
+        }
+    }
+    0
+}
+
+/// 网址默认图标：站点没有 favicon、拉取中或拉取失败时显示内嵌地球图标；
+/// 内嵌资源加载失败才回退到系统 .url 关联图标。
+unsafe fn default_url_icon() -> isize {
+    let icon = load_icon_from_ico_sized(DEFAULT_URL_ICON_BYTES, 64);
+    if icon != 0 {
+        return icon;
+    }
+    shell_icon_for_target("quicklaunch\\site.url", 0x80, true)
 }
 
 /// 按扩展名取系统文件图标（SHGFI_USEFILEATTRIBUTES 不访问磁盘，不走 Shell 解析路径）。
@@ -2364,38 +2448,12 @@ unsafe fn shell_icon_for_extension(ext: &str) -> isize {
     } else {
         format!("quicklaunch\\qlicon.{ext}")
     };
-    let w = wide(&fake_name);
-    let mut sfi: SHFILEINFOW = zeroed();
-    let ok = SHGetFileInfoW(
-        w.as_ptr(),
-        0x80, // FILE_ATTRIBUTE_NORMAL
-        &mut sfi,
-        std::mem::size_of::<SHFILEINFOW>() as u32,
-        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
-    );
-    if ok != 0 && !sfi.hIcon.is_null() {
-        sfi.hIcon as isize
-    } else {
-        0
-    }
+    shell_icon_for_target(&fake_name, 0x80, true)
 }
 
 /// 取快捷方式 / 程序对应的系统图标（Shell 会解析 .lnk 指向的目标）。
 unsafe fn shell_icon_for(target: &str) -> isize {
-    let mut sfi: SHFILEINFOW = zeroed();
-    let w = wide(target);
-    let ok = SHGetFileInfoW(
-        w.as_ptr(),
-        0,
-        &mut sfi,
-        std::mem::size_of::<SHFILEINFOW>() as u32,
-        SHGFI_ICON | SHGFI_SMALLICON,
-    );
-    if ok != 0 && !sfi.hIcon.is_null() {
-        sfi.hIcon as isize
-    } else {
-        0
-    }
+    shell_icon_for_target(target, 0, false)
 }
 
 /// 某条结果的图标缓存键：本地文件按扩展名缓存通用图标（不触碰真实路径/网络盘），
@@ -12063,7 +12121,7 @@ unsafe fn paint_preview_buttons(
         hdc,
         FONT_HINT,
         COLOR_TEXT,
-        "打开  ↵",
+        "打开",
         btns.open,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -13651,6 +13709,8 @@ unsafe extern "system" fn wnd_proc_inner(
                     if !a.hwnd.is_null() {
                         let r = client_list_rect(a);
                         InvalidateRect(a.hwnd, &r, 0);
+                        // 预览卡片左上角也使用同一图标；回填后同步刷新，避免停留在应用图标占位。
+                        invalidate_preview_region(a);
                     }
                 } else {
                     // 后台 favicon 拉取完成：清掉网址图标缓存，只重请求当前可见区内的网址行
@@ -13676,6 +13736,7 @@ unsafe extern "system" fn wnd_proc_inner(
                     if !a.hwnd.is_null() {
                         let r = client_list_rect(a);
                         InvalidateRect(a.hwnd, &r, 0);
+                        invalidate_preview_region(a);
                     }
                 }
             }
