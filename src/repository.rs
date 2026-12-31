@@ -20,7 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 当前状态文件格式版本。
 /// v2：网址只存于 catalog（`urls` 是派生运行态视图，不再写入磁盘），默认注解字段不序列化。
-pub const STATE_SCHEMA: u32 = 2;
+/// v3：结构与 v2 相同，`state.json` 改为紧凑 JSON（无缩进空白），降低读写与磁盘占用。
+pub const STATE_SCHEMA: u32 = 3;
 pub const STATE_FILE: &str = "state.json";
 const LOCK_TIMEOUT_MS: u32 = 5_000;
 
@@ -447,7 +448,7 @@ fn write_state_atomic(dir: &Path, path: &Path, state: &AppState) -> Result<(), S
             .map_err(|e| format!("创建临时状态文件失败（{}）：{e}", tmp.display()))?;
         {
             let mut writer = BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, state)
+            serde_json::to_writer(&mut writer, state)
                 .map_err(|e| format!("序列化状态失败: {e}"))?;
             writer.flush().map_err(|e| format!("写入临时状态文件失败: {e}"))?;
             let file = writer
@@ -823,8 +824,12 @@ mod tests {
         repo.save(&mut state).unwrap();
 
         let text = std::fs::read_to_string(repo.state_path()).unwrap();
+        assert!(
+            text.starts_with("{\"schema\":3"),
+            "state.json 应为紧凑 JSON，避免缩进空白放大读写开销"
+        );
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["schema"], 2);
+        assert_eq!(value["schema"], 3);
         assert!(value.get("urls").is_none(), "v2 不应再写顶层 urls");
         let items = value["catalog"]["items"].as_array().unwrap();
         let url_item = items.iter().find(|i| i["fact"]["source"] == "url").unwrap();
@@ -838,7 +843,7 @@ mod tests {
         assert!(shortcut["fact"].get("keywords").is_none());
 
         let loaded = repo.load().unwrap();
-        assert_eq!(loaded.schema, 2);
+        assert_eq!(loaded.schema, 3);
         assert_eq!(loaded.urls.len(), 1);
         assert_eq!(loaded.urls[0].name, "A");
         assert_eq!(loaded.urls[0].tags, vec!["web".to_string()]);
@@ -905,10 +910,10 @@ mod tests {
                 Ok(((), changed))
             })
             .unwrap();
-        assert_eq!(migrated.schema, 2);
+        assert_eq!(migrated.schema, 3);
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(repo.state_path()).unwrap()).unwrap();
-        assert_eq!(raw["schema"], 2);
+        assert_eq!(raw["schema"], 3);
         assert!(raw.get("urls").is_none());
         let again = repo.load().unwrap();
         let url_ids: Vec<&str> = again

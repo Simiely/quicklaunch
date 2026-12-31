@@ -13,7 +13,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 static WEB_PORT: AtomicU16 = AtomicU16::new(0);
 
@@ -308,6 +309,69 @@ fn build_data_json() -> Result<Value, String> {
     }))
 }
 
+/// `/api/data` 响应的缓存指纹：只 stat 状态文件与图标目录，不解析状态。
+/// 状态写入采用原子替换，mtime/长度必变；新图标文件会改变 icons 目录 mtime。
+/// 同名图标文件被覆盖只影响 `/icon` 响应内容，不影响 `/api/data` 中的文件名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DataFingerprint {
+    state_modified: Option<SystemTime>,
+    state_len: u64,
+    icons_modified: Option<SystemTime>,
+}
+
+fn data_fingerprint(dir: &std::path::Path) -> DataFingerprint {
+    let state = std::fs::metadata(dir.join(crate::repository::STATE_FILE)).ok();
+    let icons_modified = std::fs::metadata(dir.join("icons"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    DataFingerprint {
+        state_modified: state.as_ref().and_then(|m| m.modified().ok()),
+        state_len: state.map(|m| m.len()).unwrap_or(0),
+        icons_modified,
+    }
+}
+
+struct DataCache {
+    fingerprint: DataFingerprint,
+    body: Arc<Vec<u8>>,
+    etag: String,
+}
+
+impl DataCache {
+    /// 指纹未变时复用已序列化响应体与 ETag，避免每 5 秒轮询重建整份 JSON。
+    fn resolve(
+        slot: &mut Option<DataCache>,
+        fingerprint: DataFingerprint,
+        build: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<(Arc<Vec<u8>>, String), String> {
+        if let Some(cache) = slot.as_ref() {
+            if cache.fingerprint == fingerprint && !cache.body.is_empty() {
+                return Ok((Arc::clone(&cache.body), cache.etag.clone()));
+            }
+        }
+        let body = build()?;
+        let etag = format!("\"{:016x}\"", fnv1a_bytes(&body));
+        let body = Arc::new(body);
+        *slot = Some(DataCache {
+            fingerprint,
+            body: Arc::clone(&body),
+            etag: etag.clone(),
+        });
+        Ok((body, etag))
+    }
+}
+
+static DATA_CACHE: Mutex<Option<DataCache>> = Mutex::new(None);
+
+fn cached_data_response() -> Result<(Arc<Vec<u8>>, String), String> {
+    let fingerprint = data_fingerprint(&data_dir());
+    let mut guard = DATA_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    DataCache::resolve(&mut guard, fingerprint, || {
+        let data = build_data_json()?;
+        Ok(serde_json::to_vec(&data).unwrap_or_else(|_| b"{}".to_vec()))
+    })
+}
+
 fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -330,10 +394,8 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
 
     match path {
         "/" | "/index.html" => respond(&mut stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()),
-        "/api/data" => match build_data_json() {
-            Ok(data) => {
-                let body = serde_json::to_vec(&data).unwrap_or_else(|_| b"{}".to_vec());
-                let etag = format!("\"{:016x}\"", fnv1a_bytes(&body));
+        "/api/data" => match cached_data_response() {
+            Ok((body, etag)) => {
                 let extra = format!("ETag: {etag}\r\n");
                 if etag_matches(&req, &etag) {
                     return respond_with(
@@ -738,5 +800,62 @@ mod tests {
         assert!(etag_matches("If-None-Match: W/\"abc\"", etag));
         assert!(!etag_matches("If-None-Match: \"def\"", etag));
         assert!(!etag_matches("X-Other: \"abc\"", etag));
+    }
+
+    #[test]
+    fn data_cache_reuses_body_until_fingerprint_changes() {
+        let fp_a = DataFingerprint {
+            state_modified: Some(SystemTime::UNIX_EPOCH),
+            state_len: 10,
+            icons_modified: None,
+        };
+        let fp_b = DataFingerprint {
+            state_len: 11,
+            ..fp_a.clone()
+        };
+        let mut slot = None;
+        let mut builds = 0;
+        let (body1, etag1) = DataCache::resolve(&mut slot, fp_a.clone(), || {
+            builds += 1;
+            Ok(b"first".to_vec())
+        })
+        .unwrap();
+        let (body2, etag2) = DataCache::resolve(&mut slot, fp_a.clone(), || {
+            builds += 1;
+            Ok(b"should-not-run".to_vec())
+        })
+        .unwrap();
+        assert_eq!(builds, 1);
+        assert_eq!(body1, body2);
+        assert_eq!(etag1, etag2);
+        assert_eq!(body2.as_slice(), b"first");
+
+        let (body3, etag3) = DataCache::resolve(&mut slot, fp_b, || {
+            builds += 1;
+            Ok(b"second-body".to_vec())
+        })
+        .unwrap();
+        assert_eq!(builds, 2);
+        assert_eq!(body3.as_slice(), b"second-body");
+        assert_ne!(etag1, etag3);
+    }
+
+    #[test]
+    fn data_fingerprint_tracks_state_and_icon_changes() {
+        let dir = std::env::temp_dir().join(format!("ql-web-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp_missing = data_fingerprint(&dir);
+        std::fs::write(dir.join("state.json"), b"{}").unwrap();
+        let fp_state = data_fingerprint(&dir);
+        assert_ne!(fp_missing, fp_state);
+        std::fs::write(dir.join("state.json"), b"{\"schema\":2}").unwrap();
+        let fp_longer = data_fingerprint(&dir);
+        assert_ne!(fp_state, fp_longer);
+        std::fs::create_dir_all(dir.join("icons")).unwrap();
+        let fp_icons = data_fingerprint(&dir);
+        assert_ne!(fp_longer, fp_icons);
+        assert!(fp_icons.icons_modified.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
