@@ -45,7 +45,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FillRgn, GetStockObject, GetObjectW, LOGPEN,
     GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, RGBQUAD, AC_SRC_ALPHA, AC_SRC_OVER,
-    GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, TEXTMETRICW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, StretchBlt, SRCCOPY,
+    GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, TEXTMETRICW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, ClientToScreen, StretchBlt, SRCCOPY,
     ValidateRect, SetWindowRgn,
     IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetViewportOrgEx, UpdateWindow,
     SetBkColor, PS_SOLID,
@@ -3153,6 +3153,697 @@ unsafe extern "system" fn popup_menu_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+// —— 颜色工具与 HSB 主题色选择弹窗 ——
+
+/// 将标准 `0x00RRGGBB` 转为 HSB（H 0..360，S/V 0..1）。
+fn rgb_to_hsb(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) * 60.0
+    } else if (max - g).abs() <= 1e-6 {
+        ((b - r) / delta + 2.0) * 60.0
+    } else {
+        ((r - g) / delta + 4.0) * 60.0
+    };
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+/// 将 HSB 转为标准 `0x00RRGGBB`。
+fn hsb_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let h6 = h / 60.0;
+    let x = c * (1.0 - (h6.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match h6.floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let to_u8 = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b)
+}
+
+/// `0x00RRGGBB` -> GDI COLORREF（`0x00BBGGRR`）。
+fn rgb_to_colorref(rgb: u32) -> u32 {
+    ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+}
+
+/// `#RRGGBBAA`（配置存储格式，AABBGGRR）-> 标准 RGB + 透明度。
+fn rgb_alpha_from_argb(argb: u32) -> (u32, u8) {
+    let rgb = ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF);
+    (rgb, ((argb >> 24) & 0xFF) as u8)
+}
+
+/// 标准 RGB + 透明度 -> 旧版亚克力使用的 AABBGGRR。
+fn rgb_argb_with_alpha(rgb: u32, alpha: u8) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    ((alpha as u32) << 24) | (b << 16) | (g << 8) | r
+}
+
+/// 标准 RGB + 透明度 -> `#RRGGBBAA`。
+fn tint_hex_from_rgb_alpha(rgb: u32, alpha: u8) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}{:02X}",
+        (rgb >> 16) & 0xFF,
+        (rgb >> 8) & 0xFF,
+        rgb & 0xFF,
+        alpha
+    )
+}
+
+const CP_LOGICAL_W: f32 = 320.0;
+const CP_LOGICAL_H: f32 = 402.0;
+
+struct ColorPickerLayout {
+    w: i32,
+    h: i32,
+    sv: RECT,
+    hue: RECT,
+    title: RECT,
+    close: RECT,
+    preview: RECT,
+    hex: RECT,
+    readout: RECT,
+    cancel: RECT,
+    ok: RECT,
+}
+
+fn cp_layout(dpi: u32) -> ColorPickerLayout {
+    ColorPickerLayout {
+        w: px(dpi, CP_LOGICAL_W),
+        h: px(dpi, CP_LOGICAL_H),
+        title: st_logical_rect(20.0, 16.0, 248.0, 24.0, dpi),
+        close: st_logical_rect(278.0, 12.0, 22.0, 24.0, dpi),
+        sv: st_logical_rect(20.0, 54.0, 242.0, 190.0, dpi),
+        hue: st_logical_rect(278.0, 54.0, 22.0, 190.0, dpi),
+        preview: st_logical_rect(20.0, 260.0, 72.0, 36.0, dpi),
+        hex: st_logical_rect(104.0, 260.0, 196.0, 36.0, dpi),
+        readout: st_logical_rect(20.0, 306.0, 280.0, 20.0, dpi),
+        cancel: st_logical_rect(188.0, 350.0, 52.0, 32.0, dpi),
+        ok: st_logical_rect(248.0, 350.0, 52.0, 32.0, dpi),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpDrag {
+    Sv,
+    Hue,
+}
+
+struct ColorPickerRuntime {
+    dpi: u32,
+    h: f32,
+    s: f32,
+    v: f32,
+    result: Option<u32>,
+    closed: bool,
+    drag: Option<CpDrag>,
+    hover_tracking: bool,
+    hot: u8,
+    sv: RECT,
+    hue: RECT,
+    title: RECT,
+    close: RECT,
+    preview: RECT,
+    hex: RECT,
+    readout: RECT,
+    cancel: RECT,
+    ok: RECT,
+}
+
+fn cp_contains(r: &RECT, pt: &POINT) -> bool {
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+unsafe fn cp_fill_round_rgb(hdc: HDC, rc: RECT, radius: i32, rgb: u32) {
+    let brush = CreateSolidBrush(rgb_to_colorref(rgb));
+    if brush.is_null() {
+        return;
+    }
+    ui_fill_round(hdc, rc, radius, brush as isize);
+    DeleteObject(brush as HGDIOBJ);
+}
+
+unsafe fn cp_outline_round(hdc: HDC, rc: RECT, radius: i32, thickness: i32, rgb: u32) {
+    let pen = CreatePen(PS_SOLID, thickness.max(1), rgb_to_colorref(rgb));
+    if pen.is_null() {
+        return;
+    }
+    let old_pen = SelectObject(hdc, pen as HGDIOBJ);
+    let old_brush = SelectObject(hdc, GetStockObject(5) as HGDIOBJ);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as HGDIOBJ);
+}
+
+unsafe fn cp_ellipse_outline(hdc: HDC, cx: i32, cy: i32, radius: i32, thickness: i32, rgb: u32) {
+    let pen = CreatePen(PS_SOLID, thickness.max(1), rgb_to_colorref(rgb));
+    if pen.is_null() {
+        return;
+    }
+    let old_pen = SelectObject(hdc, pen as HGDIOBJ);
+    let old_brush = SelectObject(hdc, GetStockObject(5) as HGDIOBJ);
+    Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as HGDIOBJ);
+}
+
+/// 把二维渐变绘制到圆角矩形内（通过 DIB 逐像素生成，再裁剪到圆角）。
+unsafe fn cp_gradient_rect<F: Fn(i32, i32, i32, i32) -> u32>(
+    hdc: HDC,
+    rc: RECT,
+    radius: i32,
+    pixel: F,
+) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (mem, bmp, old_bmp, bits) = dib_create(w, h);
+    if mem.is_null() || bits.is_null() {
+        return;
+    }
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let rgb = pixel(x, y, w, h);
+            // DIB 内存为 BGRA，按小端 u32 读是 0xAARRGGBB。
+            pixels[(y * w + x) as usize] = 0xFF00_0000 | (rgb & 0x00FF_FFFF);
+        }
+    }
+    let saved = SaveDC(hdc);
+    let rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, radius * 2, radius * 2);
+    if !rgn.is_null() {
+        SelectClipRgn(hdc, rgn);
+    }
+    BitBlt(hdc, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
+    RestoreDC(hdc, saved);
+    if !rgn.is_null() {
+        DeleteObject(rgn as HGDIOBJ);
+    }
+    let mut dc = mem;
+    let mut bmp = bmp;
+    let mut old_bmp = old_bmp;
+    let mut bits = bits;
+    dib_release(&mut dc, &mut bmp, &mut old_bmp, &mut bits);
+}
+
+unsafe fn cp_draw_sv_square(hdc: HDC, rc: RECT, hue: f32, rdpi: u32) {
+    let radius = px(rdpi, 8.0);
+    cp_gradient_rect(hdc, rc, radius, |x, y, w, h| {
+        let s = if w > 1 { x as f32 / (w - 1) as f32 } else { 0.0 };
+        let v = if h > 1 {
+            1.0 - y as f32 / (h - 1) as f32
+        } else {
+            1.0
+        };
+        hsb_to_rgb(hue, s, v)
+    });
+    cp_outline_round(hdc, rc, radius, px(rdpi, 1.0).max(1), 0x3A3F47);
+}
+
+unsafe fn cp_draw_hue_bar(hdc: HDC, rc: RECT, rdpi: u32) {
+    let radius = px(rdpi, 8.0);
+    cp_gradient_rect(hdc, rc, radius, |_x, y, _w, h| {
+        let hue = if h > 1 {
+            y as f32 / (h - 1) as f32 * 359.999
+        } else {
+            0.0
+        };
+        hsb_to_rgb(hue, 1.0, 1.0)
+    });
+    cp_outline_round(hdc, rc, radius, px(rdpi, 1.0).max(1), 0x3A3F47);
+}
+
+unsafe fn cp_update_drag(rt: &mut ColorPickerRuntime, pt: &POINT) {
+    match rt.drag {
+        Some(CpDrag::Sv) => {
+            let w = (rt.sv.right - rt.sv.left - 1).max(1) as f32;
+            let h = (rt.sv.bottom - rt.sv.top - 1).max(1) as f32;
+            rt.s = ((pt.x - rt.sv.left) as f32 / w).clamp(0.0, 1.0);
+            rt.v = (1.0 - (pt.y - rt.sv.top) as f32 / h).clamp(0.0, 1.0);
+        }
+        Some(CpDrag::Hue) => {
+            let h = (rt.hue.bottom - rt.hue.top - 1).max(1) as f32;
+            rt.h = ((pt.y - rt.hue.top) as f32 / h * 360.0).clamp(0.0, 359.999);
+        }
+        None => {}
+    }
+}
+
+unsafe fn cp_set_hot(rt: &mut ColorPickerRuntime, pt: &POINT) -> bool {
+    let hot = if cp_contains(&rt.close, pt) {
+        3
+    } else if cp_contains(&rt.ok, pt) {
+        2
+    } else if cp_contains(&rt.cancel, pt) {
+        1
+    } else {
+        0
+    };
+    if rt.hot != hot {
+        rt.hot = hot;
+        true
+    } else {
+        false
+    }
+}
+
+unsafe fn paint_color_picker_body<F: Fn(RECT) -> RECT>(
+    dc: HDC,
+    rt: &ColorPickerRuntime,
+    rdpi: u32,
+    map: F,
+) {
+    let cur = hsb_to_rgb(rt.h, rt.s, rt.v);
+    let mut title = map(rt.title);
+    st_text(
+        dc,
+        FONT_LIST,
+        COLOR_TEXT,
+        "选择主题色",
+        &mut title,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+    if rt.hot == 3 {
+        let close = map(rt.close);
+        ui_stroke_round(
+            dc,
+            close,
+            px(rdpi, 7.0),
+            BRUSH_SELECTED,
+            PEN_SELECTED_BORDER,
+        );
+    }
+    let mut close = map(rt.close);
+    st_text(
+        dc,
+        FONT_LIST,
+        if rt.hot == 3 { COLOR_TEXT } else { COLOR_TEXT2 },
+        "×",
+        &mut close,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+    );
+
+    let sv = map(rt.sv);
+    cp_draw_sv_square(dc, sv, rt.h, rdpi);
+    let sw = (sv.right - sv.left - 1).max(1) as f32;
+    let sh = (sv.bottom - sv.top - 1).max(1) as f32;
+    let mx = sv.left + (rt.s * sw) as i32;
+    let my = sv.top + ((1.0 - rt.v) * sh) as i32;
+    let mr = px(rdpi, 6.0).max(3);
+    cp_ellipse_outline(dc, mx, my, mr, (mr / 2).max(2), 0x000000);
+    cp_ellipse_outline(dc, mx, my, mr, (mr / 4).max(1), 0xFFFFFF);
+
+    let hue = map(rt.hue);
+    cp_draw_hue_bar(dc, hue, rdpi);
+    let hh = (hue.bottom - hue.top - 1).max(1) as f32;
+    let hy = hue.top + ((rt.h.rem_euclid(360.0) / 360.0) * hh) as i32;
+    let thumb = st_rc(
+        hue.left - px(rdpi, 4.0),
+        hy - px(rdpi, 3.0),
+        hue.right + px(rdpi, 4.0),
+        hy + px(rdpi, 3.0),
+    );
+    cp_fill_round_rgb(dc, thumb, px(rdpi, 3.0), 0xFFFFFF);
+    cp_outline_round(dc, thumb, px(rdpi, 3.0), px(rdpi, 1.0).max(1), 0x000000);
+
+    let preview = map(rt.preview);
+    cp_fill_round_rgb(dc, preview, px(rdpi, 8.0), cur);
+    cp_outline_round(
+        dc,
+        preview,
+        px(rdpi, 8.0),
+        px(rdpi, 1.0).max(1),
+        0x3A3F47,
+    );
+    let mut hex = map(rt.hex);
+    let hex_text = format!("#{:06X}", cur);
+    st_text(
+        dc,
+        FONT_LIST,
+        COLOR_TEXT,
+        &hex_text,
+        &mut hex,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+    let mut readout = map(rt.readout);
+    let hue_deg = (rt.h.round() as i32).rem_euclid(360);
+    let s_pct = (rt.s * 100.0).round() as i32;
+    let v_pct = (rt.v * 100.0).round() as i32;
+    let readout_text = format!("H {hue_deg}°   S {s_pct}%   B {v_pct}%");
+    st_text(
+        dc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        &readout_text,
+        &mut readout,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+
+    let sep = map(st_rc(
+        px(rt.dpi, 20.0),
+        px(rt.dpi, 336.0),
+        px(rt.dpi, 300.0),
+        px(rt.dpi, 337.0),
+    ));
+    FillRect(dc, &sep, BRUSH_DIVIDER as HBRUSH);
+    st_btn(dc, rdpi, map(rt.cancel), "取消", 0);
+    st_btn(dc, rdpi, map(rt.ok), "确定", 1);
+}
+
+unsafe fn paint_color_picker(hwnd: HWND, rt: &ColorPickerRuntime) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let cw = rc.right;
+    let ch = rc.bottom;
+    let dpi = rt.dpi;
+    let rdpi = render_dpi_for(dpi);
+    let rw = render_dim(cw, dpi, rdpi);
+    let rh = render_dim(ch, dpi, rdpi);
+    let popup_frame = ptr::addr_of_mut!(FRAME_POPUP);
+    if let Some((frame_scope, frame_dc)) = FrameScope::enter(popup_frame, hdc, rw, rh) {
+        let rrc = RECT {
+            left: 0,
+            top: 0,
+            right: rw,
+            bottom: rh,
+        };
+        FillRect(frame_dc, &rrc, BRUSH_CARD as HBRUSH);
+        {
+            let _font_scope = PaintFontScope::enter();
+            ui_stroke_round(
+                frame_dc,
+                rrc,
+                px(rdpi, 12.0),
+                BRUSH_CARD,
+                PEN_CARD_BORDER,
+            );
+            paint_color_picker_body(frame_dc, rt, rdpi, |r| scale_rect_to(r, cw, ch, rw, rh));
+        }
+        let dirty = if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
+            ps.rcPaint
+        } else {
+            rc
+        };
+        frame_commit_scaled(popup_frame, hdc, &dirty, cw, ch, false);
+        drop(frame_scope);
+    } else {
+        FillRect(hdc, &rc, BRUSH_CARD as HBRUSH);
+        ui_stroke_round(
+            hdc,
+            rc,
+            px(dpi, 12.0),
+            BRUSH_CARD,
+            PEN_CARD_BORDER,
+        );
+        paint_color_picker_body(hdc, rt, dpi, |r| r);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn color_picker_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        let rt = (*cs).lpCreateParams as *mut ColorPickerRuntime;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, rt as isize);
+        return 0;
+    }
+    let rt = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ColorPickerRuntime;
+    if rt.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let rt = &mut *rt;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_color_picker(hwnd, rt);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            if rt.drag.is_some() {
+                cp_update_drag(rt, &pt);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if cp_set_hot(rt, &pt) {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            if !rt.hover_tracking {
+                rt.hover_tracking = true;
+                let mut tme: TRACKMOUSEEVENT = zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            rt.hover_tracking = false;
+            if rt.hot != 0 {
+                rt.hot = 0;
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            if cp_contains(&rt.ok, &pt) {
+                rt.result = Some(hsb_to_rgb(rt.h, rt.s, rt.v));
+                rt.closed = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if cp_contains(&rt.cancel, &pt) || cp_contains(&rt.close, &pt) {
+                rt.closed = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if cp_contains(&rt.sv, &pt) {
+                rt.drag = Some(CpDrag::Sv);
+                cp_update_drag(rt, &pt);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            if cp_contains(&rt.hue, &pt) {
+                rt.drag = Some(CpDrag::Hue);
+                cp_update_drag(rt, &pt);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            if pt.x < rc.left || pt.y < rc.top || pt.x >= rc.right || pt.y >= rc.bottom {
+                rt.closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if rt.drag.take().is_some() {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            if vk == VK_ESCAPE {
+                rt.closed = true;
+                DestroyWindow(hwnd);
+            } else if vk == VK_RETURN {
+                rt.result = Some(hsb_to_rgb(rt.h, rt.s, rt.v));
+                rt.closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) as u32 == WA_INACTIVE && !rt.closed {
+                rt.closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            if !rt.closed {
+                rt.closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            rt.closed = true;
+            frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_POPUP));
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 弹出主题一致的 HSB 选色弹窗，阻塞到确定/取消；返回确定后的 `0x00RRGGBB`。
+unsafe fn show_color_picker(
+    owner: HWND,
+    x: i32,
+    y: i32,
+    initial_rgb: u32,
+) -> Option<u32> {
+    let dpi = current_menu_dpi();
+    let layout = cp_layout(dpi);
+    let width = layout.w;
+    let height = layout.h;
+    let mut wx = x;
+    let mut wy = y;
+    let probe = POINT { x, y };
+    let mon = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+        let wa = mi.rcWork;
+        if wx + width > wa.right {
+            wx = (wa.right - width).max(wa.left);
+        }
+        if wy + height > wa.bottom {
+            wy = (wa.bottom - height).max(wa.top);
+        }
+        if wx < wa.left {
+            wx = wa.left;
+        }
+        if wy < wa.top {
+            wy = wa.top;
+        }
+    }
+
+    let class = wide("QuickLaunchColorPicker");
+    let hinst = GetModuleHandleW(ptr::null());
+    let mut wc: WNDCLASSEXW = zeroed();
+    wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+    wc.style = 0x0001 | 0x0002 | 0x0002_0000;
+    wc.lpfnWndProc = Some(color_picker_wnd_proc);
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+    wc.lpszClassName = class.as_ptr();
+    let _ = RegisterClassExW(&wc);
+
+    let (h, s, v) = rgb_to_hsb(initial_rgb);
+    let mut rt = Box::new(ColorPickerRuntime {
+        dpi,
+        h,
+        s,
+        v,
+        result: None,
+        closed: false,
+        drag: None,
+        hover_tracking: false,
+        hot: 0,
+        sv: layout.sv,
+        hue: layout.hue,
+        title: layout.title,
+        close: layout.close,
+        preview: layout.preview,
+        hex: layout.hex,
+        readout: layout.readout,
+        cancel: layout.cancel,
+        ok: layout.ok,
+    });
+    let rt_ptr = &mut *rt as *mut ColorPickerRuntime;
+    POPUP_MENU_OPEN.store(true, Ordering::SeqCst);
+    let title = wide("");
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        class.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP,
+        wx,
+        wy,
+        width,
+        height,
+        owner,
+        ptr::null_mut(),
+        hinst,
+        rt_ptr as *mut std::ffi::c_void,
+    );
+    if hwnd.is_null() {
+        POPUP_MENU_OPEN.store(false, Ordering::SeqCst);
+        return None;
+    }
+    let radius = px(dpi, 12.0);
+    let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+    if !rgn.is_null() {
+        SetWindowRgn(hwnd, rgn, 1);
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        wx,
+        wy,
+        width,
+        height,
+        SWP_SHOWWINDOW,
+    );
+    if GetForegroundWindow() != hwnd {
+        activate_window(hwnd, hwnd);
+    }
+    SetFocus(hwnd);
+    SetCapture(hwnd);
+    InvalidateRect(hwnd, ptr::null(), 0);
+    UpdateWindow(hwnd);
+
+    let mut msg: MSG = zeroed();
+    while !rt.closed {
+        let got = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+        if got <= 0 {
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    let result = rt.result;
+    if !rt.closed {
+        DestroyWindow(hwnd);
+    }
+    POPUP_MENU_OPEN.store(false, Ordering::SeqCst);
+    if IsWindowVisible(owner) != 0 {
+        SetForegroundWindow(owner);
+    }
+    result
 }
 
 /// 启动时强制本进程使用深色应用模式（Win10 1903+ / Win11 uxtheme 序号导出）：
@@ -7160,7 +7851,6 @@ const SET_FOLDER_LIST: i32 = 2101;
 const SET_URL_LIST: i32 = 2102;
 const SET_EVERYTHING_PATH_EDIT: i32 = 2103;
 const SET_ARKE_PATH_EDIT: i32 = 2104;
-const SET_GLASS_TINT_EDIT: i32 = 3013;
 const SET_PAGE_COUNT: usize = 6;
 const SET_NAV_TITLES: [&str; SET_PAGE_COUNT] = [
     "基本设置",
@@ -7400,9 +8090,13 @@ struct SettingsState {
     /// 窗口模糊效果（无玻璃 / 旧版亚克力）。
     glass: GlassMode,
     saved_glass: GlassMode,
-    /// 旧版亚克力主题色（#RRGGBBAA，含透明度）。
-    glass_tint: String,
+    /// 旧版亚克力主题色：颜色（0x00RRGGBB）与不透明度（0-255）独立设置。
+    glass_rgb: u32,
+    glass_alpha: u8,
+    /// 已保存的 #RRGGBBAA，用于取消时回滚与比较。
     saved_glass_tint: String,
+    /// 是否正在拖动不透明度滑条。
+    opacity_drag: bool,
     url_entries: Vec<UrlEntry>,
     urls_sel: Option<usize>,
     status: String,
@@ -7418,7 +8112,6 @@ struct SettingsState {
     // 基本设置页
     e_key: HWND,
     e_max: HWND,
-    e_glass_tint: HWND,
     l_folders: HWND,
     // Agent 与网页页
     agent_enabled: bool,
@@ -7687,7 +8380,7 @@ fn st_content_viewport(sh: i32, dpi: u32) -> (i32, i32) {
 
 fn st_page_bottom_logical(page: usize, excluded_rows: usize) -> f32 {
     match page {
-        0 => 796.0,
+        0 => 844.0,
         1 => 580.0,
         2 => 478.0,
         3 => 874.0,
@@ -7832,29 +8525,23 @@ fn st_glass_none_rect(dpi: u32) -> RECT {
 fn st_glass_legacy_rect(dpi: u32) -> RECT {
     st_logical_rect(553.0, 538.0, 305.0, 86.0, dpi)
 }
-fn st_glass_tint_swatch_rect(dpi: u32) -> RECT {
-    st_logical_rect(646.0, 633.0, 30.0, 32.0, dpi)
+fn st_glass_color_btn_rect(dpi: u32) -> RECT {
+    st_logical_rect(646.0, 633.0, 210.0, 32.0, dpi)
 }
-fn st_glass_tint_field_rect(dpi: u32) -> RECT {
-    st_logical_rect(684.0, 633.0, 172.0, 32.0, dpi)
+fn st_glass_opacity_slider_rect(dpi: u32) -> RECT {
+    st_logical_rect(646.0, 694.0, 142.0, 20.0, dpi)
 }
-fn st_glass_tint_edit_rect(dpi: u32) -> RECT {
-    let r = st_glass_tint_field_rect(dpi);
-    st_rc(
-        r.left + px(dpi, 8.0),
-        r.top + px(dpi, 6.0),
-        r.right - px(dpi, 8.0),
-        r.bottom - px(dpi, 6.0),
-    )
+fn st_glass_opacity_value_rect(dpi: u32) -> RECT {
+    st_logical_rect(796.0, 692.0, 60.0, 24.0, dpi)
 }
 fn st_autostart_switch_rect(dpi: u32) -> RECT {
     st_logical_rect(814.0, 222.0, 44.0, 26.0, dpi)
 }
 fn st_details_switch_rect(dpi: u32) -> RECT {
-    st_logical_rect(814.0, 688.0, 44.0, 26.0, dpi)
+    st_logical_rect(814.0, 742.0, 44.0, 26.0, dpi)
 }
 fn st_preview_switch_rect(dpi: u32) -> RECT {
-    st_logical_rect(814.0, 736.0, 44.0, 26.0, dpi)
+    st_logical_rect(814.0, 790.0, 44.0, 26.0, dpi)
 }
 
 // —— 网址书签页 ——
@@ -8290,6 +8977,136 @@ unsafe fn settings_mark_dirty(hwnd: HWND, st: &mut SettingsState) {
     }
 }
 
+/// 将当前颜色 + 不透明度即时预览到启动器主窗口（仅旧版亚克力模式可见）。
+unsafe fn st_preview_glass_tint(st: &SettingsState) {
+    if st.glass == GlassMode::LegacyAcrylic && !st.main_hwnd.is_null() {
+        apply_glass_mode(
+            st.main_hwnd,
+            GlassMode::LegacyAcrylic,
+            rgb_argb_with_alpha(st.glass_rgb, st.glass_alpha),
+        );
+    }
+}
+
+/// 按鼠标 x 坐标更新不透明度（0–255）并刷新预览与草稿状态。
+unsafe fn st_set_opacity_from_x(st: &mut SettingsState, hwnd: HWND, x: i32) {
+    let dpi = st.dpi;
+    let r = st_glass_opacity_slider_rect(dpi);
+    let pad = px(dpi, 7.0);
+    let x0 = r.left + pad;
+    let x1 = (r.right - pad).max(x0 + 1);
+    let t = ((x - x0) as f32 / (x1 - x0) as f32).clamp(0.0, 1.0);
+    let alpha = (t * 255.0).round() as u8;
+    if st.glass_alpha != alpha {
+        st.glass_alpha = alpha;
+        st_preview_glass_tint(st);
+        settings_mark_dirty(hwnd, st);
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+/// 绘制「主题色」按钮：左侧色块 + hex，右侧 HSB 提示。
+unsafe fn st_draw_glass_color_button(hdc: HDC, dpi: u32, st: &SettingsState) {
+    let btn = st_glass_color_btn_rect(dpi);
+    st_field_box(hdc, dpi, btn, false, 8.0);
+    let sw = st_rc(
+        btn.left + px(dpi, 8.0),
+        btn.top + px(dpi, 6.0),
+        btn.left + px(dpi, 28.0),
+        btn.bottom - px(dpi, 6.0),
+    );
+    cp_fill_round_rgb(hdc, sw, px(dpi, 5.0), st.glass_rgb);
+    cp_outline_round(hdc, sw, px(dpi, 5.0), px(dpi, 1.0).max(1), 0x3A3F47);
+    let mut hr = st_rc(
+        btn.left + px(dpi, 38.0),
+        btn.top,
+        btn.right - px(dpi, 44.0),
+        btn.bottom,
+    );
+    let hex = format!("#{:06X}", st.glass_rgb);
+    st_text(
+        hdc,
+        FONT_LIST,
+        COLOR_TEXT,
+        &hex,
+        &mut hr,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+    );
+    let mut hint = st_rc(
+        btn.right - px(dpi, 44.0),
+        btn.top,
+        btn.right - px(dpi, 10.0),
+        btn.bottom,
+    );
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        "HSB",
+        &mut hint,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+    );
+}
+
+/// 绘制「不透明度」滑条与百分比数值。
+unsafe fn st_draw_opacity_slider(hdc: HDC, dpi: u32, st: &SettingsState) {
+    let r = st_glass_opacity_slider_rect(dpi);
+    let pad = px(dpi, 7.0);
+    let x0 = r.left + pad;
+    let x1 = (r.right - pad).max(x0 + 1);
+    let cy = (r.top + r.bottom) / 2;
+    let th = px(dpi, 4.0).max(2);
+    let track = st_rc(x0, cy - th / 2, x1, cy - th / 2 + th);
+    ui_fill_round(hdc, track, th / 2, BRUSH_SEG_ACTIVE);
+    let t = st.glass_alpha as f32 / 255.0;
+    let tx = x0 + ((x1 - x0) as f32 * t).round() as i32;
+    if tx > x0 {
+        let fill = st_rc(x0, track.top, tx, track.bottom);
+        ui_fill_round(hdc, fill, th / 2, BRUSH_ACCENT_BTN);
+    }
+    let or = px(dpi, 7.0).max(3);
+    st_fill_circle(
+        hdc,
+        st_rc(tx - or, cy - or, tx + or, cy + or),
+        BRUSH_ACCENT_BTN,
+    );
+    let ir = px(dpi, 4.0).max(2);
+    st_fill_circle(
+        hdc,
+        st_rc(tx - ir, cy - ir, tx + ir, cy + ir),
+        BRUSH_KNOB,
+    );
+    let pct = ((st.glass_alpha as f32 / 255.0) * 100.0).round() as u32;
+    let mut vr = st_glass_opacity_value_rect(dpi);
+    st_text(
+        hdc,
+        FONT_LIST,
+        COLOR_TEXT,
+        &format!("{pct}%"),
+        &mut vr,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+    );
+}
+
+/// 点击主题色按钮：弹出 HSB 调色板，确定后更新颜色、预览并标记未保存。
+unsafe fn settings_open_color_picker(hwnd: HWND, st: &mut SettingsState) {
+    let dpi = st.dpi;
+    let btn = st_glass_color_btn_rect(dpi);
+    let mut anchor = POINT {
+        x: btn.left,
+        y: btn.bottom - st.scroll + px(dpi, 6.0),
+    };
+    ClientToScreen(hwnd, &mut anchor);
+    if let Some(rgb) = show_color_picker(hwnd, anchor.x, anchor.y, st.glass_rgb) {
+        if st.glass_rgb != rgb {
+            st.glass_rgb = rgb;
+            st_preview_glass_tint(st);
+            settings_mark_dirty(hwnd, st);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+
 /// 创建设置窗口用的单行 / 多行输入框。
 unsafe fn st_make_edit(parent: HWND, id: i32, style: u32, r: &RECT) -> HWND {
     let h = CreateWindowExW(
@@ -8366,8 +9183,6 @@ unsafe fn settings_create_controls(hwnd: HWND, st: &mut SettingsState) {
     );
     let r = st_max_edit_rect(dpi);
     st.e_max = st_make_edit(hwnd, 3012, ES_AUTOHSCROLL as u32, &r);
-    let r = st_glass_tint_edit_rect(dpi);
-    st.e_glass_tint = st_make_edit(hwnd, SET_GLASS_TINT_EDIT, ES_AUTOHSCROLL as u32, &r);
     let r = st_folder_list_rect(sw, dpi);
     st.l_folders = st_make_listbox(hwnd, SET_FOLDER_LIST, &r, dpi, 36.0);
 
@@ -8435,7 +9250,6 @@ unsafe fn settings_sync_controls(hwnd: HWND, st: &SettingsState) {
     let basic = page == 0;
     place(st.e_key, st_key_edit_rect(dpi), basic);
     place(st.e_max, st_max_edit_rect(dpi), basic);
-    place(st.e_glass_tint, st_glass_tint_edit_rect(dpi), basic);
     // 空列表隐藏原生 LISTBOX，改由页面绘制居中空态提示，避免大片无内容暗块。
     place(
         st.l_folders,
@@ -8613,6 +9427,11 @@ unsafe fn open_settings(main_hwnd: HWND) {
     let cfg = state.config;
     let url_file = cfg.scan.url_file.clone();
     let url_entries = state.urls;
+    let tint_argb = parse_glass_tint(&cfg.appearance.glass_tint)
+        .or_else(|| parse_glass_tint(DEFAULT_GLASS_TINT))
+        .unwrap_or(0xE61C_1714);
+    let (glass_rgb, glass_alpha) = rgb_alpha_from_argb(tint_argb);
+    let saved_glass_tint = tint_hex_from_rgb_alpha(glass_rgb, glass_alpha);
     let mut mods = [false; 4];
     for m in &cfg.hotkey.modifiers {
         let ml = m.to_lowercase();
@@ -8666,8 +9485,10 @@ unsafe fn open_settings(main_hwnd: HWND) {
         show_preview: cfg.ui.show_preview,
         glass: cfg.appearance.glass,
         saved_glass: cfg.appearance.glass,
-        glass_tint: cfg.appearance.glass_tint.clone(),
-        saved_glass_tint: cfg.appearance.glass_tint.clone(),
+        glass_rgb,
+        glass_alpha,
+        saved_glass_tint,
+        opacity_drag: false,
         agent_enabled: cfg.agent.enabled,
         url_entries,
         urls_sel: None,
@@ -8679,7 +9500,6 @@ unsafe fn open_settings(main_hwnd: HWND) {
         loading: false,
         e_key: ptr::null_mut(),
         e_max: ptr::null_mut(),
-        e_glass_tint: ptr::null_mut(),
         l_folders: ptr::null_mut(),
         l_urls: ptr::null_mut(),
         e_url_name: ptr::null_mut(),
@@ -8702,7 +9522,6 @@ unsafe fn open_settings(main_hwnd: HWND) {
     });
     let key_text = cfg.hotkey.key.clone();
     let max_text = cfg.search.max_results.to_string();
-    let glass_tint_text = cfg.appearance.glass_tint.clone();
     let ev_path_text = cfg.search.everything_path.clone();
     let arke_path_text = cfg.search.arke_path.clone();
     let st_raw = Box::into_raw(st);
@@ -8780,7 +9599,6 @@ unsafe fn open_settings(main_hwnd: HWND) {
     st.loading = true;
     set_text(st.e_key, &key_text);
     set_text(st.e_max, &max_text);
-    set_text(st.e_glass_tint, &glass_tint_text);
     set_text(st.e_everything_path, &ev_path_text);
     set_text(st.e_arke_path, &arke_path_text);
     for f in &st.extra_folders {
@@ -8994,11 +9812,9 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         Ok(n) if (1..=MAX_RESULTS_LIMIT).contains(&n) => n,
         _ => return Err(format!("最大结果数需为 1–{MAX_RESULTS_LIMIT} 之间的整数")),
     };
-    // 校验磨砂主题色：#RRGGBB 或 #RRGGBBAA（含透明度）
-    let glass_tint = get_text(st.e_glass_tint).trim().to_string();
-    let glass_tint_argb = parse_glass_tint(&glass_tint).ok_or_else(|| {
-        "磨砂主题色格式无效：请输入 #RRGGBB 或 #RRGGBBAA（如 #14171CE6）".to_string()
-    })?;
+    // 磨砂主题色：界面已拆分为颜色与不透明度两个参数，存储仍拼装为 #RRGGBBAA 保持兼容
+    let glass_tint = tint_hex_from_rgb_alpha(st.glass_rgb, st.glass_alpha);
+    let glass_tint_argb = rgb_argb_with_alpha(st.glass_rgb, st.glass_alpha);
     // 校验网址
     for (i, e) in st.url_entries.iter().enumerate() {
         if e.url.trim().is_empty() {
@@ -9124,7 +9940,6 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
     };
     // 保存成功后记下已应用方案，关闭设置窗口时不再回滚；主窗口与设置窗口热生效
     st.saved_glass = st.glass;
-    st.glass_tint = glass_tint.clone();
     st.saved_glass_tint = glass_tint;
     let saved_mode = st.glass;
     apply_glass_mode(st.main_hwnd, saved_mode, glass_tint_argb);
@@ -9737,26 +10552,20 @@ unsafe fn st_draw_page_general(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) 
     }
 
     st_section_label(hdc, dpi, "窗口与显示", 224.0, 504.0);
-    st_draw_card(hdc, dpi, st_logical_rect(224.0, 524.0, swl - 224.0 - ST_CONTENT_PAD, 252.0, dpi));
+    st_draw_card(hdc, dpi, st_logical_rect(224.0, 524.0, swl - 224.0 - ST_CONTENT_PAD, 300.0, dpi));
     st_draw_glass_card(hdc, dpi, st_glass_none_rect(dpi), st.glass == GlassMode::None, false);
     st_draw_glass_card(hdc, dpi, st_glass_legacy_rect(dpi), st.glass == GlassMode::LegacyAcrylic, true);
     st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 624.0);
-    st_row_text(hdc, dpi, 240.0, 633.0, 392.0, "磨砂主题色", "自定义 #RRGGBBAA；前 6 位颜色，后 2 位透明度");
-    let tint_swatch = st_glass_tint_swatch_rect(dpi);
-    let tint_argb = parse_glass_tint(&st.glass_tint)
-        .or_else(|| parse_glass_tint(DEFAULT_GLASS_TINT))
-        .unwrap_or(0xE61C_1714);
-    let tint_brush = CreateSolidBrush(tint_argb & 0x00FF_FFFF) as isize;
-    if tint_brush != 0 {
-        ui_stroke_round(hdc, tint_swatch, px(dpi, 8.0), tint_brush, PEN_CARD_BORDER);
-        DeleteObject(tint_brush as HGDIOBJ);
-    }
-    st_field_box(hdc, dpi, st_glass_tint_field_rect(dpi), st.focus_id == SET_GLASS_TINT_EDIT, 8.0);
+    st_row_text(hdc, dpi, 240.0, 633.0, 392.0, "主题色", "点击色块打开 HSB 调色板选择颜色");
+    st_draw_glass_color_button(hdc, dpi, st);
     st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 678.0);
-    st_row_text(hdc, dpi, 240.0, 689.0, 535.0, "显示详情行", "每条结果显示路径、网址、标签与备注的第二行");
+    st_row_text(hdc, dpi, 240.0, 689.0, 392.0, "不透明度", "0% 完全透明，100% 完全不透明");
+    st_draw_opacity_slider(hdc, dpi, st);
+    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 732.0);
+    st_row_text(hdc, dpi, 240.0, 743.0, 535.0, "显示详情行", "每条结果显示路径、网址、标签与备注的第二行");
     st_switch(hdc, dpi, st_details_switch_rect(dpi), st.show_details);
-    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 726.0);
-    st_row_text(hdc, dpi, 240.0, 737.0, 535.0, "显示右侧详情与预览", "应用/网址详情、文件信息、PNG 与文本只读预览");
+    st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 780.0);
+    st_row_text(hdc, dpi, 240.0, 791.0, 535.0, "显示右侧详情与预览", "应用/网址详情、文件信息、PNG 与文本只读预览");
     st_switch(hdc, dpi, st_preview_switch_rect(dpi), st.show_preview);
 }
 
@@ -10655,22 +11464,11 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                     return 0;
                 }
                 let edit_id = matches!(control_id, 3011 | 3012 | 3021 | 3022 | 3023 | 3024)
-                    || control_id == SET_GLASS_TINT_EDIT
                     || control_id == SET_EVERYTHING_PATH_EDIT
                     || control_id == SET_ARKE_PATH_EDIT;
                 if edit_id && notify_code == EN_CHANGE {
                     defer_idle_trim(hwnd);
                     if !(*st).loading {
-                        if control_id == SET_GLASS_TINT_EDIT {
-                            let text = get_text((*st).e_glass_tint).trim().to_string();
-                            (*st).glass_tint = text.clone();
-                            if (*st).glass == GlassMode::LegacyAcrylic {
-                                if let (Some(tint), true) = (parse_glass_tint(&text), !(*st).main_hwnd.is_null()) {
-                                    apply_glass_mode((*st).main_hwnd, GlassMode::LegacyAcrylic, tint);
-                                }
-                            }
-                            InvalidateRect(hwnd, ptr::null(), 0);
-                        }
                         settings_mark_dirty(hwnd, &mut *st);
                     }
                     return 0;
@@ -10689,6 +11487,31 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() && (*st).opacity_drag && (*st).page == 0 {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                st_set_opacity_from_x(&mut *st, hwnd, x);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() && (*st).opacity_drag {
+                (*st).opacity_drag = false;
+                ReleaseCapture();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if !st.is_null() {
+                (*st).opacity_drag = false;
+            }
+            0
         }
         WM_LBUTTONDOWN => {
             let st = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
@@ -10751,8 +11574,14 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                         SetFocus((*st).e_max);
                         return 0;
                     }
-                    if hitp(&st_logical_rect(646.0, 633.0, 210.0, 32.0, dpi)) {
-                        SetFocus((*st).e_glass_tint);
+                    if hitp(&st_glass_color_btn_rect(dpi)) {
+                        settings_open_color_picker(hwnd, &mut *st);
+                        return 0;
+                    }
+                    if hitp(&st_expand(st_glass_opacity_slider_rect(dpi), dpi, 0.0, 8.0)) {
+                        (*st).opacity_drag = true;
+                        SetCapture(hwnd);
+                        st_set_opacity_from_x(&mut *st, hwnd, x);
                         return 0;
                     }
                     if hitp(&st_expand(st_autostart_switch_rect(dpi), dpi, 4.0, 9.0)) {
@@ -10784,9 +11613,7 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                         apply_glass_mode(hwnd, GlassMode::None, 0);
                         let main = (*st).main_hwnd;
                         if !main.is_null() {
-                            let tint = parse_glass_tint(&(*st).glass_tint)
-                                .or_else(|| parse_glass_tint(DEFAULT_GLASS_TINT))
-                                .unwrap_or(0xE61C_1714);
+                            let tint = rgb_argb_with_alpha((*st).glass_rgb, (*st).glass_alpha);
                             apply_glass_mode(main, GlassMode::LegacyAcrylic, tint);
                         }
                         settings_mark_dirty(hwnd, &mut *st);
@@ -11009,7 +11836,8 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                 stv.update_cancel = None;
                 stv.update_req = None;
                 let stv = &*st;
-                if stv.glass != stv.saved_glass || stv.glass_tint != stv.saved_glass_tint {
+                let current_tint = tint_hex_from_rgb_alpha(stv.glass_rgb, stv.glass_alpha);
+                if stv.glass != stv.saved_glass || current_tint != stv.saved_glass_tint {
                     apply_glass_mode(hwnd, GlassMode::None, 0);
                     let app = APP_PTR as *mut App;
                     if !app.is_null() && !stv.main_hwnd.is_null() && (*app).hwnd == stv.main_hwnd {
@@ -14191,6 +15019,24 @@ pub fn register_hotkey(hwnd: HWND, modifiers: &[String], key: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hsb_color_conversion_and_tint_packing() {
+        assert_eq!(hsb_to_rgb(0.0, 1.0, 1.0), 0xFF0000);
+        assert_eq!(hsb_to_rgb(120.0, 1.0, 1.0), 0x00FF00);
+        assert_eq!(hsb_to_rgb(240.0, 1.0, 1.0), 0x0000FF);
+        assert_eq!(hsb_to_rgb(0.0, 0.0, 0.0), 0x000000);
+        assert_eq!(hsb_to_rgb(0.0, 0.0, 1.0), 0xFFFFFF);
+        let (h, s, v) = rgb_to_hsb(0x14171C);
+        assert!((210.0..=240.0).contains(&h), "hue={h}");
+        assert!(s > 0.0 && s < 1.0, "sat={s}");
+        assert!(v > 0.0 && v < 1.0, "val={v}");
+        assert_eq!(hsb_to_rgb(h, s, v), 0x14171C);
+        assert_eq!(rgb_argb_with_alpha(0x14171C, 0xE6), 0xE61C1714);
+        assert_eq!(rgb_alpha_from_argb(0xE61C1714), (0x14171C, 0xE6));
+        assert_eq!(tint_hex_from_rgb_alpha(0x14171C, 0xE6), "#14171CE6");
+        assert_eq!(rgb_to_colorref(0x14171C), 0x1C1714);
+    }
 
     #[test]
     fn shortcut_dedupe_key_keeps_same_exe_with_different_arguments() {
