@@ -55,7 +55,7 @@ cargo build --release
 2. 备份现有 `quicklaunch.exe`。
 3. 复制 `target\release\quicklaunch.exe` 到发布目录。
 4. 启动新版；首次启动会在同目录生成 `config-sync.manifest.json`，并把旧版 exe 同目录的 `state.json` 自动迁移到 `%LOCALAPPDATA%\quicklaunch\`（`settings.json`/`urls.json` 在 `config\`）；旧文件保留不覆盖，`icons/` 与 `local-state.json` 等本机数据不被同步。
-5. 打开设置窗口确认版本号为 `v0.3.17`（或本次版本）。
+5. 打开设置窗口确认版本号为 `v0.3.18`（或本次版本）。
 
 ## 在线更新发布
 

@@ -2,6 +2,14 @@
 
 本项目从 v0.2.5 起按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录；版本号与 `Cargo.toml` 一致。
 
+## v0.3.18 — 2026-12-31
+
+### 优化与修复
+
+- **弹出菜单文字改为原生 ClearType 渲染**：托盘右键菜单等自绘弹出菜单的圆角背景、选中高亮与分隔线继续使用 2x 超采样画布，但菜单文字与勾选符号改在提交后的原生窗口 DC 上以系统同款 `CLEARTYPE_QUALITY` 直接绘制，不再经超采样缩回，消除文字发虚，观感与系统桌面图标标签一致。
+- **字体用途分离**：`UiFonts::create`（编辑框与弹出菜单原生文字）改用 ClearType；`UiFonts::create_paint`（超采样画布）保持灰度抗锯齿，避免超采样文字出现次像素彩边。
+- **测试**：`cargo test --release` 97 项通过（1 项 ignored）；本地门禁 `LOCAL GATE: PASS`。
+
 ## v0.3.17 — 2026-12-31
 
 ### 新增与优化

@@ -49,7 +49,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     ValidateRect, SetWindowRgn,
     IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetViewportOrgEx, UpdateWindow,
     SetBkColor, PS_SOLID,
-    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_TOP, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
@@ -1023,7 +1023,8 @@ struct UiFonts {
 
 impl UiFonts {
     unsafe fn create(dpi: u32) -> Self {
-        let (search, title, list, panel, hint) = create_fonts(dpi, dpi);
+        // 原生控件（EDIT）与弹出菜单文字直接按 1x 物理像素绘制，使用系统桌面标签一致的 ClearType。
+        let (search, title, list, panel, hint) = create_fonts(dpi, dpi, CLEARTYPE_QUALITY as u32);
         Self {
             search: OwnedFont::from_raw(search),
             title: OwnedFont::from_raw(title),
@@ -1036,7 +1037,7 @@ impl UiFonts {
     /// 绘制字体按 `render_dpi` 创建，但字号先按系统真实 DPI 取整，再等比放大到超采样画布，
     /// 确保缩回真实窗口像素后字号与原设计一致。
     unsafe fn create_paint(actual_dpi: u32, render_dpi: u32) -> Self {
-        let (search, title, list, panel, hint) = create_fonts(actual_dpi, render_dpi);
+        let (search, title, list, panel, hint) = create_fonts(actual_dpi, render_dpi, ANTIALIASED_QUALITY as u32);
         Self {
             search: OwnedFont::from_raw(search),
             title: OwnedFont::from_raw(title),
@@ -2916,6 +2917,28 @@ fn popup_move_selection(rt: &mut PopupMenuRuntime, delta: i32) {
     }
 }
 
+/// 弹出菜单文字：在已提交的背景上直接按原生 DPI 用 ClearType 绘制，避免超采样缩回后发虚。
+/// 背景与圆角仍由超采样画布绘制，文字不再进入超采样画布。
+unsafe fn paint_popup_menu_labels(hdc: HDC, rt: &PopupMenuRuntime, dpi: u32) {
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX;
+    for (i, item) in rt.items.iter().enumerate() {
+        if item.separator {
+            continue;
+        }
+        let row = rt.rows[i];
+        let mut tr = row;
+        tr.left += px(dpi, 28.0);
+        tr.right -= px(dpi, 12.0);
+        if item.checked {
+            let mut cr = row;
+            cr.left += px(dpi, 8.0);
+            cr.right = tr.left;
+            st_text(hdc, FONT_HINT, COLOR_ACCENT, "✓", &cr, flags);
+        }
+        st_text(hdc, FONT_LIST, COLOR_TEXT, &item.label, &tr, flags);
+    }
+}
+
 unsafe fn paint_popup_menu(hwnd: HWND, rt: &PopupMenuRuntime) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -2953,30 +2976,6 @@ unsafe fn paint_popup_menu(hwnd: HWND, rt: &PopupMenuRuntime) {
                 if rt.selected == i as i32 {
                     ui_stroke_round(frame_dc, row, px(rdpi, 8.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
                 }
-                let mut tr = row;
-                tr.left += px(rdpi, 28.0);
-                tr.right -= px(rdpi, 12.0);
-                if item.checked {
-                    let mut cr = row;
-                    cr.left += px(rdpi, 8.0);
-                    cr.right = tr.left;
-                    st_text(
-                        frame_dc,
-                        FONT_HINT,
-                        COLOR_ACCENT,
-                        "✓",
-                        &mut cr,
-                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-                    );
-                }
-                st_text(
-                    frame_dc,
-                    FONT_LIST,
-                    COLOR_TEXT,
-                    &item.label,
-                    &mut tr,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-                );
             }
         }
         let dirty = if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
@@ -3005,32 +3004,10 @@ unsafe fn paint_popup_menu(hwnd: HWND, rt: &PopupMenuRuntime) {
             if rt.selected == i as i32 {
                 ui_stroke_round(hdc, row, px(dpi, 8.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
             }
-            let mut tr = row;
-            tr.left += px(dpi, 28.0);
-            tr.right -= px(dpi, 12.0);
-            if item.checked {
-                let mut cr = row;
-                cr.left += px(dpi, 8.0);
-                cr.right = tr.left;
-                st_text(
-                    hdc,
-                    FONT_HINT,
-                    COLOR_ACCENT,
-                    "✓",
-                    &mut cr,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-                );
-            }
-            st_text(
-                hdc,
-                FONT_LIST,
-                COLOR_TEXT,
-                &item.label,
-                &mut tr,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-            );
         }
     }
+    // 文字层使用原生 1x 字体（CLEARTYPE_QUALITY），与系统桌面标签观感一致。
+    paint_popup_menu_labels(hdc, rt, dpi);
     EndPaint(hwnd, &ps);
 }
 
@@ -4235,7 +4212,7 @@ unsafe fn apply_dpi_change(hwnd: HWND, app: &mut App, new_dpi: u32, suggested: O
 }
 
 /// 按实际 DPI 取整后的字号像素高度，再按 `render_dpi / actual_dpi` 放大到超采样画布。
-unsafe fn create_fonts(actual_dpi: u32, render_dpi: u32) -> (isize, isize, isize, isize, isize) {
+unsafe fn create_fonts(actual_dpi: u32, render_dpi: u32, quality: u32) -> (isize, isize, isize, isize, isize) {
     let family = wide("Microsoft YaHei UI");
     let mk_font = |pt: f32, weight: i32| -> isize {
         // 先按真实窗口 DPI 取整得到显示字号，再等比放大到超采样画布，缩回后字号不变。
@@ -4253,9 +4230,9 @@ unsafe fn create_fonts(actual_dpi: u32, render_dpi: u32) -> (isize, isize, isize
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            // 超采样画布使用灰度抗锯齿：在 2x 画布上栅格化后再面积平均缩回，
-            // 既没有 ClearType 次像素彩边，又能得到比 1x 灰度更细的笔画过渡。
-            ANTIALIASED_QUALITY as u32,
+            // 超采样画布走灰度抗锯齿，面积平均缩回后圆角与笔画过渡自然；
+            // 原生 1x 绘制（菜单文字、EDIT）传 CLEARTYPE_QUALITY，与系统桌面标签一致。
+            quality,
             (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
             family.as_ptr(),
         ) as isize
