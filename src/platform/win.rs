@@ -43,12 +43,12 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWM_BB_ENABLE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
+    BeginPaint, BitBlt, AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FillRgn, GetStockObject, GetObjectW, LOGPEN,
     GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, RGBQUAD, AC_SRC_ALPHA, AC_SRC_OVER,
     GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, TEXTMETRICW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, StretchBlt, SRCCOPY,
     ValidateRect, SetWindowRgn,
     IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetViewportOrgEx, UpdateWindow,
-    SetBkColor, PtInRegion, PS_SOLID,
+    SetBkColor, PS_SOLID,
     SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_TOP, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -5932,7 +5932,8 @@ unsafe fn refresh_file_list(app: &mut App, query: &str) {
         app.file_search_last_input = None;
         app.file_retry_left = 0;
         KillTimer(app.hwnd, TIMER_FILE_RETRY);
-        populate_results(app, Vec::new(), Some("输入关键词搜索本地文件"));
+        // 未输入关键词时内容区保持空白，不显示列表也不放占位提示。
+        populate_results(app, Vec::new(), None);
         return;
     }
     match app.file_backend {
@@ -6036,6 +6037,11 @@ unsafe fn refresh_list(app: &mut App) {
     }
 
     let now = unix_now();
+    // 未输入关键词时内容区保持空白：不再把全部应用/网址列出来。
+    if query.trim().is_empty() {
+        populate_results(app, Vec::new(), None);
+        return;
+    }
     let results: Vec<ScoredItem> = app
         .catalog
         .search_with_usage(&query, Some(app.usage.log()), now)
@@ -7097,13 +7103,14 @@ const SET_URL_LIST: i32 = 2102;
 const SET_EVERYTHING_PATH_EDIT: i32 = 2103;
 const SET_ARKE_PATH_EDIT: i32 = 2104;
 const SET_GLASS_TINT_EDIT: i32 = 3013;
-const SET_PAGE_COUNT: usize = 5;
+const SET_PAGE_COUNT: usize = 6;
 const SET_NAV_TITLES: [&str; SET_PAGE_COUNT] = [
     "基本设置",
     "网址书签",
     "Agent 与网页",
     "本地搜索",
     "关于与更新",
+    "已排除",
 ];
 const SET_MOD_LABELS: [&str; 4] = ["Win", "Alt", "Ctrl", "Shift"];
 
@@ -7231,6 +7238,92 @@ unsafe fn sync_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
+#[derive(Clone)]
+enum ExcludedKind {
+    Item(ItemId),
+    FilePath(String),
+}
+
+#[derive(Clone)]
+struct ExcludedRow {
+    kind: ExcludedKind,
+    title: String,
+    detail: String,
+}
+
+/// 汇总当前被排除的内容：应用/网址（Catalog 中 hidden=true）与本地文件黑名单。
+fn collect_excluded_rows(cfg: &Config, catalog: &Catalog) -> Vec<ExcludedRow> {
+    let mut rows = Vec::new();
+    for item in &catalog.items {
+        if item.annotation.hidden {
+            let title = item.display_name().trim().to_string();
+            rows.push(ExcludedRow {
+                kind: ExcludedKind::Item(item.fact.id.clone()),
+                title: if title.is_empty() { item.fact.target.clone() } else { title },
+                detail: format!("应用/网址  ·  {}", item.fact.target),
+            });
+        }
+    }
+    for path in &cfg.search.excluded_paths {
+        let p = Path::new(path);
+        let title = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(path.as_str())
+            .to_string();
+        rows.push(ExcludedRow {
+            kind: ExcludedKind::FilePath(path.clone()),
+            title,
+            detail: format!("本地文件  ·  {path}"),
+        });
+    }
+    rows
+}
+
+/// 恢复单个被排除的条目/路径；立即写回统一状态仓库，主窗口通过 reload.signal 热重载。
+fn persist_restore_excluded(row: &ExcludedRow) -> bool {
+    match &row.kind {
+        ExcludedKind::Item(id) => {
+            let id = id.clone();
+            Repository::from_data_dir()
+                .update(|state| {
+                    if let Some(item) = state.catalog.items.iter_mut().find(|i| i.fact.id == id) {
+                        item.annotation.hidden = false;
+                    }
+                    Ok(())
+                })
+                .is_ok()
+        }
+        ExcludedKind::FilePath(path) => {
+            let key = normalize_exclude_key(path);
+            Repository::from_data_dir()
+                .update(|state| {
+                    state
+                        .config
+                        .search
+                        .excluded_paths
+                        .retain(|e| normalize_exclude_key(e) != key);
+                    Ok(())
+                })
+                .is_ok()
+        }
+    }
+}
+
+/// 恢复全部已排除内容：所有 hidden 条目重新显示，并清空本地文件黑名单。
+fn persist_restore_all_excluded() -> bool {
+    Repository::from_data_dir()
+        .update(|state| {
+            for item in state.catalog.items.iter_mut() {
+                item.annotation.hidden = false;
+            }
+            state.config.search.excluded_paths.clear();
+            Ok(())
+        })
+        .is_ok()
+}
+
 struct SettingsState {
     main_hwnd: HWND,
     dpi: u32,
@@ -7293,6 +7386,8 @@ struct SettingsState {
     update_cancel: Option<Arc<AtomicBool>>,
     /// 当前更新请求代际；事件代际不匹配时一律丢弃。
     update_req: Option<u64>,
+    // 已排除内容页（恢复操作立即写盘）
+    excluded: Vec<ExcludedRow>,
 }
 
 fn ql_data_dir() -> PathBuf {
@@ -7532,18 +7627,19 @@ fn st_content_viewport(sh: i32, dpi: u32) -> (i32, i32) {
     (px(dpi, ST_TOPBAR_H), sh - px(dpi, ST_FOOTER_H))
 }
 
-fn st_page_bottom_logical(page: usize) -> f32 {
+fn st_page_bottom_logical(page: usize, excluded_rows: usize) -> f32 {
     match page {
         0 => 796.0,
         1 => 580.0,
         2 => 478.0,
         3 => 874.0,
-        _ => 560.0,
+        4 => 560.0,
+        _ => ST_EXCLUDED_TOP + excluded_rows as f32 * ST_EXCLUDED_STEP + 42.0,
     }
 }
 
-fn st_scroll_max(page: usize, sh: i32, dpi: u32) -> i32 {
-    let bottom = px(dpi, st_page_bottom_logical(page));
+fn st_scroll_max(page: usize, sh: i32, dpi: u32, excluded_rows: usize) -> i32 {
+    let bottom = px(dpi, st_page_bottom_logical(page, excluded_rows));
     let view_bottom = sh - px(dpi, ST_FOOTER_H) - px(dpi, 10.0);
     (bottom - view_bottom).max(0)
 }
@@ -7558,6 +7654,35 @@ fn st_save_chip_rect(sw: i32, dpi: u32) -> RECT {
 
 fn st_nav_rect(i: usize, dpi: u32) -> RECT {
     st_logical_rect(12.0, 80.0 + i as f32 * 47.0, 172.0, 44.0, dpi)
+}
+
+const ST_EXCLUDED_TOP: f32 = 156.0;
+const ST_EXCLUDED_STEP: f32 = 64.0;
+const ST_EXCLUDED_ROW_H: f32 = 56.0;
+
+fn st_excluded_row_rect(sw: i32, i: usize, dpi: u32) -> RECT {
+    let swl = sw as f32 / dpi_scale(dpi);
+    st_logical_rect(
+        224.0,
+        ST_EXCLUDED_TOP + i as f32 * ST_EXCLUDED_STEP,
+        (swl - 224.0 - ST_CONTENT_PAD).max(120.0),
+        ST_EXCLUDED_ROW_H,
+        dpi,
+    )
+}
+
+fn st_excluded_restore_rect(sw: i32, i: usize, dpi: u32) -> RECT {
+    let row = st_excluded_row_rect(sw, i, dpi);
+    let w = px(dpi, 68.0);
+    let h = px(dpi, 32.0);
+    let right = row.right - px(dpi, 12.0);
+    let top = row.top + (row.bottom - row.top - h) / 2;
+    st_rc(right - w, top, right, top + h)
+}
+
+fn st_excluded_restore_all_rect(sw: i32, dpi: u32) -> RECT {
+    let swl = sw as f32 / dpi_scale(dpi);
+    st_logical_rect(swl - ST_CONTENT_PAD - 92.0, 104.0, 92.0, 32.0, dpi)
 }
 
 fn st_save_rect(sw: i32, sh: i32, dpi: u32) -> RECT {
@@ -8070,7 +8195,7 @@ unsafe fn st_nav_icon(hdc: HDC, dpi: u32, page: usize, x: i32, y: i32, active: b
             MoveToEx(hdc, x + p(10.0), y + p(10.0), ptr::null_mut());
             LineTo(hdc, x + p(15.0), y + p(15.0));
         }
-        _ => {
+        4 => {
             // 更新：环形箭头
             Ellipse(hdc, x + p(1.0), y + p(1.0), x + p(14.5), y + p(14.5));
             MoveToEx(hdc, x + p(7.5), y + p(11.0), ptr::null_mut());
@@ -8079,6 +8204,12 @@ unsafe fn st_nav_icon(hdc: HDC, dpi: u32, page: usize, x: i32, y: i32, active: b
             LineTo(hdc, x + p(4.5), y + p(7.5));
             MoveToEx(hdc, x + p(7.5), y + p(4.5), ptr::null_mut());
             LineTo(hdc, x + p(10.5), y + p(7.5));
+        }
+        _ => {
+            // 已排除：禁止符号（圆 + 斜线）
+            Ellipse(hdc, x + p(1.0), y + p(1.0), x + p(15.0), y + p(15.0));
+            MoveToEx(hdc, x + p(4.5), y + p(4.5), ptr::null_mut());
+            LineTo(hdc, x + p(11.5), y + p(11.5));
         }
     }
     SelectObject(hdc, old_brush);
@@ -8291,7 +8422,7 @@ unsafe fn settings_reflow_controls(hwnd: HWND, st: &SettingsState) {
 }
 
 unsafe fn settings_clamp_scroll(st: &mut SettingsState, sh: i32) {
-    let max = st_scroll_max(st.page, sh, st.dpi);
+    let max = st_scroll_max(st.page, sh, st.dpi, st.excluded.len());
     if st.scroll > max {
         st.scroll = max;
     }
@@ -8304,7 +8435,7 @@ unsafe fn settings_scroll_to(hwnd: HWND, st: &mut SettingsState, target: i32) {
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
     let sh = rc.bottom - rc.top;
-    let max = st_scroll_max(st.page, sh, st.dpi);
+    let max = st_scroll_max(st.page, sh, st.dpi, st.excluded.len());
     let next = target.clamp(0, max);
     if next != st.scroll {
         st.scroll = next;
@@ -8420,6 +8551,7 @@ unsafe fn open_settings(main_hwnd: HWND) {
             return;
         }
     };
+    let excluded = collect_excluded_rows(&state.config, &state.catalog);
     let cfg = state.config;
     let url_file = cfg.scan.url_file.clone();
     let url_entries = state.urls;
@@ -8508,6 +8640,7 @@ unsafe fn open_settings(main_hwnd: HWND) {
         update: UpdUi::Idle,
         update_cancel: None,
         update_req: None,
+        excluded,
     });
     let key_text = cfg.hotkey.key.clone();
     let max_text = cfg.search.max_results.to_string();
@@ -9013,6 +9146,7 @@ const SET_PAGE_SUBTITLES: [&str; SET_PAGE_COUNT] = [
     "MCP 接入、本地管理网页与数据目录",
     "检索后端、启动行为、路径与文件排序",
     "版本信息、手动检查与在线更新",
+    "查看并恢复已排除的应用、网址与本地文件",
 ];
 
 fn st_file_sort_label(sort: FileSort) -> &'static str {
@@ -9297,6 +9431,19 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
                 &mut ar,
                 DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
             );
+        } else if i == 5 && !st.excluded.is_empty() {
+            let badge = st_logical_rect(x + 172.0 - 30.0, y + 13.0, 22.0, 18.0, dpi);
+            ui_stroke_round(hdc, badge, px(dpi, 9.0), BRUSH_BTN, PEN_CARD_BORDER);
+            let mut nr = badge;
+            let count = st.excluded.len().to_string();
+            st_text(
+                hdc,
+                FONT_HINT,
+                COLOR_TEXT2,
+                &count,
+                &mut nr,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+            );
         }
     }
 
@@ -9374,10 +9521,14 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
     let footer_y = sh as f32 / dpi_scale(dpi) - ST_FOOTER_H;
     st_draw_hline(hdc, dpi, ST_SIDEBAR_W, sw as f32 / dpi_scale(dpi), footer_y);
     let on_update_page = st.page == 4;
+    let on_excluded_page = st.page == 5;
+    let no_save_page = on_update_page || on_excluded_page;
     let (foot_text, foot_color) = if st.status.is_empty() {
         (
             if on_update_page {
                 "启动时不联网；检查、下载与安装均由你手动触发"
+            } else if on_excluded_page {
+                "恢复后立即生效，并在主窗口重新参与检索"
             } else {
                 "修改后点击「保存设置」立即生效，无需重启"
             },
@@ -9399,7 +9550,7 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
     );
     let save = st_save_rect(sw, sh, dpi);
     let cancel = st_cancel_rect(sw, sh, dpi);
-    let status_right = if on_update_page {
+    let status_right = if no_save_page {
         sw as f32 / dpi_scale(dpi) - ST_CONTENT_PAD
     } else {
         cancel.left as f32 / dpi_scale(dpi) - 12.0
@@ -9413,15 +9564,15 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
         &mut fsr,
         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    // 「关于与更新」页没有可保存的设置项，只保留底栏状态提示，避免出现无意义的保存/取消按钮。
-    if !on_update_page {
+    // 「关于与更新」「已排除」页没有需要保存的设置项，只保留底栏状态提示。
+    if !no_save_page {
         st_btn(hdc, dpi, cancel, "取消", 2);
         st_btn(hdc, dpi, save, "保存设置", 1);
     }
 
     // 滚动条
     if let Some(max) = {
-        let m = st_scroll_max(st.page, sh, dpi);
+        let m = st_scroll_max(st.page, sh, dpi, st.excluded.len());
         if m > 0 { Some(m) } else { None }
     } {
         let track = st_scroll_track_rect(sw, sh, dpi);
@@ -10105,6 +10256,98 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
     );
 }
 
+unsafe fn st_draw_page_excluded(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
+    let swl = sw as f32 / dpi_scale(dpi);
+    st_section_label(hdc, dpi, "已排除内容", 224.0, 92.0);
+    let mut sum = st_logical_rect(
+        226.0,
+        116.0,
+        (swl - 226.0 - ST_CONTENT_PAD - 104.0).max(160.0),
+        18.0,
+        dpi,
+    );
+    st_text(
+        hdc,
+        FONT_HINT,
+        COLOR_TEXT3,
+        "右键结果中的「排除」会列在这里；恢复后立即重新参与检索。",
+        &mut sum,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if !st.excluded.is_empty() {
+        st_btn(hdc, dpi, st_excluded_restore_all_rect(sw, dpi), "全部恢复", 0);
+    }
+    if st.excluded.is_empty() {
+        let mut er = st_logical_rect(
+            224.0,
+            232.0,
+            (swl - 224.0 - ST_CONTENT_PAD).max(160.0),
+            26.0,
+            dpi,
+        );
+        st_text(
+            hdc,
+            FONT_LIST,
+            COLOR_TEXT2,
+            "暂无已排除内容",
+            &mut er,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+        let mut hr = st_logical_rect(
+            224.0,
+            264.0,
+            (swl - 224.0 - ST_CONTENT_PAD).max(160.0),
+            22.0,
+            dpi,
+        );
+        st_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            "在结果列表右键选择「排除」后会出现在这里，可随时恢复。",
+            &mut hr,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+        );
+        return;
+    }
+    let row_w = (swl - 224.0 - ST_CONTENT_PAD).max(160.0);
+    for (i, row) in st.excluded.iter().enumerate() {
+        let rr = st_excluded_row_rect(sw, i, dpi);
+        ui_stroke_round(hdc, rr, px(dpi, 10.0), BRUSH_CARD, PEN_CARD_BORDER);
+        let text_right = rr.right - px(dpi, 92.0);
+        let mut tr = st_rc(
+            rr.left + px(dpi, 14.0),
+            rr.top + px(dpi, 7.0),
+            text_right,
+            rr.top + px(dpi, 27.0),
+        );
+        st_text(
+            hdc,
+            FONT_LIST,
+            COLOR_TEXT,
+            &row.title,
+            &mut tr,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mut dr = st_rc(
+            rr.left + px(dpi, 14.0),
+            rr.top + px(dpi, 28.0),
+            text_right,
+            rr.bottom - px(dpi, 6.0),
+        );
+        st_text(
+            hdc,
+            FONT_HINT,
+            COLOR_TEXT3,
+            &row.detail,
+            &mut dr,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let _ = row_w;
+        st_btn(hdc, dpi, st_excluded_restore_rect(sw, i, dpi), "恢复", 0);
+    }
+}
+
 unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u32, scroll: i32) {
     let saved = SaveDC(hdc);
     let (vt, vb) = st_content_viewport(sh, dpi);
@@ -10115,7 +10358,8 @@ unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, d
         1 => st_draw_page_urls(hdc, st, sw, dpi),
         2 => st_draw_page_agent(hdc, st, sw, dpi),
         3 => st_draw_page_search(hdc, st, sw, dpi),
-        _ => st_draw_page_update(hdc, st, sw, dpi),
+        4 => st_draw_page_update(hdc, st, sw, dpi),
+        _ => st_draw_page_excluded(hdc, st, sw, dpi),
     }
     RestoreDC(hdc, saved);
 }
@@ -10414,8 +10658,8 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                     return 0;
                 }
             }
-            // 底栏 取消 / 保存（「关于与更新」页隐藏底栏按钮，不响应点击）
-            if (*st).page != 4 {
+            // 底栏 取消 / 保存（「关于与更新」「已排除」页隐藏底栏按钮，不响应点击）
+            if (*st).page < 4 {
                 if hit(&st_cancel_rect(sw, sh, dpi)) {
                     settings_close_window(hwnd);
                     return 0;
@@ -10652,6 +10896,42 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                             },
                             _ => {}
                         }
+                        return 0;
+                    }
+                }
+                5 => {
+                    if (*st).excluded.is_empty() {
+                        return 0;
+                    }
+                    if hitp(&st_excluded_restore_all_rect(sw, dpi)) {
+                        if persist_restore_all_excluded() {
+                            (*st).excluded.clear();
+                            st_set_status(&mut *st, hwnd, "已恢复全部排除内容", false);
+                            settings_clamp_scroll(&mut *st, sh);
+                        } else {
+                            st_set_status(&mut *st, hwnd, "恢复失败：无法写入状态文件", true);
+                        }
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
+                    let mut restore_idx: Option<usize> = None;
+                    for i in 0..(*st).excluded.len() {
+                        if hitp(&st_excluded_restore_rect(sw, i, dpi)) {
+                            restore_idx = Some(i);
+                            break;
+                        }
+                    }
+                    if let Some(i) = restore_idx {
+                        let row = (&*st).excluded[i].clone();
+                        if persist_restore_excluded(&row) {
+                            (*st).excluded.remove(i);
+                            let msg = format!("已恢复「{}」", row.title);
+                            st_set_status(&mut *st, hwnd, &msg, false);
+                            settings_clamp_scroll(&mut *st, sh);
+                        } else {
+                            st_set_status(&mut *st, hwnd, "恢复失败：无法写入状态文件", true);
+                        }
+                        InvalidateRect(hwnd, ptr::null(), 0);
                         return 0;
                     }
                 }
@@ -11166,31 +11446,17 @@ unsafe fn ui_opaque_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, radius: i32, d
     if bits_ok {
         let w = bounds.right - bounds.left;
         let h = bounds.bottom - bounds.top;
-        // 与 `ui_round_rect_direct` 的 GDI RoundRect 完全相同的圆角区域：
-        // 逐点圆方程和 GDI 栅格化在 1px 边界上会差出一圈未被绘制的纯黑像素，
-        // 却会被写成 alpha=255，形成“破边”；圆角区域用 CreateRoundRectRgn 精确匹配。
-        let rgn = if radius > 0 && w > 0 && h > 0 {
-            let d = (radius * 2).min(w).min(h).max(1);
-            CreateRoundRectRgn(
-                bounds.left,
-                bounds.top,
-                bounds.right,
-                bounds.bottom,
-                d,
-                d,
-            )
-        } else {
-            ptr::null_mut()
-        };
+        // 只把实际绘制过的像素写为不透明。此前用 CreateRoundRectRgn + PtInRegion
+        // 补齐“区域内有、RoundRect 未画到”的边界像素，这些像素 RGB 仍是 0（纯黑），
+        // 写成 alpha=255 后就在圆角处留下黑色缺口/毛刺。现在圆角本身由区域填充精确绘制，
+        // 未绘制像素保持透明，交给超采样缩回时自然抗锯齿。
+        let _ = (w, h);
         for y in 0..h as usize {
             let row = pixels.add(y * stride.max(0) as usize);
             for x in 0..w as usize {
                 let px = &mut *row.add(x);
                 let touched = (px.rgbBlue | px.rgbGreen | px.rgbRed) != 0;
-                let inside = touched
-                    || rgn.is_null()
-                    || PtInRegion(rgn, bounds.left + x as i32, bounds.top + y as i32) != 0;
-                if inside {
+                if touched {
                     px.rgbReserved = 255;
                 } else {
                     px.rgbBlue = 0;
@@ -11199,9 +11465,6 @@ unsafe fn ui_opaque_layer<F: FnOnce(HDC)>(hdc: HDC, bounds: RECT, radius: i32, d
                     px.rgbReserved = 0;
                 }
             }
-        }
-        if !rgn.is_null() {
-            DeleteObject(rgn as HGDIOBJ);
         }
     }
     if !FRAME_CURRENT.is_null() {
@@ -11289,11 +11552,49 @@ unsafe fn ui_round_rect_direct(hdc: HDC, rc: RECT, radius: i32, brush: isize, pe
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
     let d = (radius * 2).min(w).min(h).max(1);
-    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
-    let old_pen = SelectObject(hdc, if pen != 0 { pen as HGDIOBJ } else { GetStockObject(8) as HGDIOBJ });
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, d, d);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
+    // 用区域填充替代 GDI RoundRect：RoundRect 的填充/描边与 CreateRoundRectRgn 在
+    // 1px 边界上存在栅格化差异，叠到透明层会留下黑角或粗细不均的描边。
+    // 这里用同一个圆角区域填底，再用向内缩进描边宽度的内区域填面色，
+    // 填充与描边共享同一几何边界；超采样缩回后边缘自然平滑。
+    let rgn = CreateRoundRectRgn(rc.left, rc.top, rc.right, rc.bottom, d, d);
+    if rgn.is_null() {
+        return;
+    }
+    if pen != 0 {
+        let mut lp: LOGPEN = zeroed();
+        let got = GetObjectW(
+            pen as HGDIOBJ,
+            std::mem::size_of::<LOGPEN>() as i32,
+            &mut lp as *mut LOGPEN as *mut std::ffi::c_void,
+        );
+        if got != 0 {
+            let bw = lp.lopnWidth.x.max(1);
+            let hb = CreateSolidBrush(lp.lopnColor);
+            if !hb.is_null() {
+                FillRgn(hdc, rgn, hb);
+                let inner = CreateRoundRectRgn(
+                    rc.left + bw,
+                    rc.top + bw,
+                    rc.right - bw,
+                    rc.bottom - bw,
+                    (d - bw * 2).max(1),
+                    (d - bw * 2).max(1),
+                );
+                if !inner.is_null() {
+                    FillRgn(hdc, inner, brush as HBRUSH);
+                    DeleteObject(inner as HGDIOBJ);
+                }
+                DeleteObject(hb as HGDIOBJ);
+            } else {
+                FillRgn(hdc, rgn, brush as HBRUSH);
+            }
+        } else {
+            FillRgn(hdc, rgn, brush as HBRUSH);
+        }
+    } else {
+        FillRgn(hdc, rgn, brush as HBRUSH);
+    }
+    DeleteObject(rgn as HGDIOBJ);
 }
 
 /// 圆角矩形填充（不描边）。
@@ -11517,6 +11818,10 @@ fn file_sort_button_rect(l: &MainLayout, dpi: u32) -> RECT {
 
 /// 列表上方的小标题：来源/数量（本地文件模式同时显示当前检索后端与排序选择）。
 unsafe fn paint_list_meta(hdc: HDC, app: &App, dpi: u32, l: &MainLayout) {
+    // 未输入关键词时内容区保持空白：不显示小标题、来源与数量。
+    if edit_query(app.edit).trim().is_empty() {
+        return;
+    }
     let n = app.results.len();
     // 结果管线会按 max_results 截断；达到上限时这里不能把截断后的数量说成“全部结果”。
     let count_text = if n == 0 {
@@ -11793,6 +12098,10 @@ unsafe fn paint_preview_buttons(
 /// 最后整块按圆角卡片轮廓写成 alpha=255 再合成到窗口，避免内部每个元素单独 alpha 合成的开销。
 unsafe fn paint_preview_panel(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLayout) {
     let Some(r) = l.preview else { return };
+    // 未输入关键词时右侧预览卡（含分界线与拖动把手）整体不显示，内容区留白。
+    if edit_query(app.edit).trim().is_empty() {
+        return;
+    }
 
     // 列表与预览卡片之间的分界线（可拖动把手），位于卡片外、直接叠在磨砂背景上
     let split_x = (l.splitter.left + l.splitter.right) / 2;
@@ -11842,6 +12151,10 @@ unsafe fn paint_preview_card_content(
         selected_result_index(app).is_none()
     };
     if empty_state {
+        // 未输入关键词时左右内容区都保持空白，只保留外框与搜索栏。
+        if edit_query(app.edit).trim().is_empty() {
+            return;
+        }
         // 空态直接给轻量引导，不复用“详情/预览”卡片，避免出现空标签、Q 图标和假详情标题。
         let pad = px(dpi, 24.0);
         let inner = RECT {
@@ -12401,6 +12714,9 @@ unsafe fn paint_results_list(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &
     let detailed = app.show_details;
     let tile_sz = if detailed { px(dpi, 36.0) } else { px(dpi, 28.0) };
     let icon_sz = if detailed { 20.0 } else { 16.0 };
+    // 内容超出可视区时右侧会绘制细滚动条：提前给滚动条留出独立通道，
+    // 避免滚动条滑块盖住选中行/文字的右边缘与圆角。
+    let scrollbar_gutter = if count > visible { px(dpi, 10.0) } else { 0 };
 
     for idx in top..end {
         let row_top = r.top + ((idx - top) as i32) * row_h;
@@ -12409,7 +12725,7 @@ unsafe fn paint_results_list(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &
             let card = RECT {
                 left: r.left + px(dpi, 2.0),
                 top: row_top + px(dpi, 3.0),
-                right: r.right - px(dpi, 2.0),
+                right: r.right - px(dpi, 2.0) - scrollbar_gutter,
                 bottom: row_top + row_h - px(dpi, 3.0),
             };
             ui_stroke_round(hdc, card, px(dpi, 10.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
@@ -12458,7 +12774,7 @@ unsafe fn paint_results_list(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &
             COLOR_HINT
         };
         let text_left = tile.right + px(dpi, 12.0);
-        let text_right = r.right - px(dpi, 14.0);
+        let text_right = r.right - px(dpi, 14.0) - scrollbar_gutter;
         if detailed {
             // 详情模式：第一行名称（半粗），第二行弱化显示目标路径/网址 + 标签 + 备注
             let title_rc = RECT {
