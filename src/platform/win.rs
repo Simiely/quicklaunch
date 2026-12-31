@@ -17,10 +17,11 @@ use crate::config::{
 };
 use crate::repository::{AppState, Repository};
 use crate::updater::{self, UpdateInfo};
+use crate::usage::{unix_now, UsageStore};
 use crate::platform::everything;
 use crate::web;
 use crate::platform::winres::{
-    ComApartment, OwnedBitmap, OwnedBrush, OwnedFont, OwnedIcon, OwnedMemDc, OwnedMenu,
+    ComApartment, OwnedBitmap, OwnedBrush, OwnedFont, OwnedIcon, OwnedMemDc,
     OwnedModule, OwnedPen,
 };
 use std::ffi::OsStr;
@@ -45,7 +46,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
     GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, RGBQUAD, AC_SRC_ALPHA, AC_SRC_OVER,
     GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, TEXTMETRICW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, StretchBlt, SRCCOPY,
-    ValidateRect,
+    ValidateRect, SetWindowRgn,
     IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetViewportOrgEx, UpdateWindow,
     SetBkColor, PtInRegion, PS_SOLID,
     SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
@@ -89,14 +90,14 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Controls::{
     BeginBufferedPaint, BP_PAINTPARAMS, BPBF_TOPDOWNDIB, BPPF_ERASE, BPPF_NOCLIP,
     BufferedPaintClear, BufferedPaintInit, BufferedPaintUnInit, DRAWITEMSTRUCT,
-    EndBufferedPaint, GetBufferedPaintBits, MEASUREITEMSTRUCT, ODS_SELECTED, SetWindowTheme,
+    EndBufferedPaint, GetBufferedPaintBits, ODS_SELECTED, SetWindowTheme,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetAsyncKeyState, GetFocus, RegisterHotKey, SetFocus,
+    keybd_event, GetAsyncKeyState, GetFocus, RegisterHotKey, SetFocus, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE,
     UnregisterHotKey, KEYEVENTF_KEYUP, ReleaseCapture, SetCapture,
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LMENU, VK_LWIN,
     VK_LCONTROL, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RSHIFT,
@@ -109,42 +110,34 @@ use windows_sys::Win32::UI::Shell::{
     NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CallNextHookEx, CallWindowProcW, CopyIcon,
-    CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GetCaretBlinkTime, GetCaretPos, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    BringWindowToTop, CallNextHookEx, CallWindowProcW, CopyIcon, DestroyIcon, CreateIconFromResourceEx,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx,
+    GetCaretBlinkTime, GetCaretPos, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HideCaret,
-    GetWindowThreadProcessId, IsWindowVisible, LoadIconW, TrackPopupMenuEx, DI_NORMAL, HICON,
-    MessageBoxW, MB_OK, MB_ICONERROR,
-    HTCAPTION, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO,
-    SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
-    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
-    EnumWindows, GetClassNameW,
-    WM_SETREDRAW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, GetWindowRect, RegisterWindowMessageW,
-    KBDLLHOOKSTRUCT, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN,
-    LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, LB_DELETESTRING,
-    LB_INSERTSTRING, WM_MOUSEWHEEL, LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LoadCursorW, MoveWindow, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    UnhookWindowsHookEx, UnregisterClassW, EN_CHANGE, ES_AUTOHSCROLL, WS_VSCROLL, SetTimer, KillTimer, WM_TIMER,
-    GWLP_USERDATA, GWLP_WNDPROC, HHOOK, GWL_EXSTYLE,
-    SetLayeredWindowAttributes, LWA_COLORKEY, WS_EX_LAYERED,
-    WM_SETCURSOR, WM_CAPTURECHANGED, WM_MOUSEMOVE, IDC_SIZEWE, SetCursor,
-    HWND_TOPMOST, IDC_ARROW, LockSetForegroundWindow, LSFW_UNLOCK, MSG,
+    GetWindowThreadProcessId, IsWindowVisible, LoadIconW, DI_NORMAL, HICON, MessageBoxW, MB_OK,
+    MB_ICONERROR, MB_YESNO, MB_ICONQUESTION, IDYES, HTCAPTION, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDI_APPLICATION,
+    MINMAXINFO, SM_CXSMICON, WM_APP, WM_CANCELMODE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_RBUTTONUP, SendMessageTimeoutW,
+    SMTO_ABORTIFHUNG, WM_COPYDATA, EnumWindows, GetClassNameW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    GetWindowRect, RegisterWindowMessageW, KBDLLHOOKSTRUCT, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT,
+    LB_GETTEXTLEN, LB_SETCURSEL, LB_SETITEMHEIGHT, LB_DELETESTRING, LB_INSERTSTRING, WM_MOUSEWHEEL,
+    LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
+    LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, UnregisterClassW,
+    EN_CHANGE, ES_AUTOHSCROLL, WS_VSCROLL, SetTimer, KillTimer, WM_TIMER, GWLP_USERDATA,
+    GWLP_WNDPROC, HHOOK, GWL_EXSTYLE, WS_EX_LAYERED, WM_SETCURSOR, WM_CAPTURECHANGED, WM_MOUSEMOVE,
+    IDC_SIZEWE, SetCursor, HWND_TOPMOST, IDC_ARROW, LockSetForegroundWindow, LSFW_UNLOCK, MSG,
     SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_GETCARETTIMEOUT,
-    SwitchToThisWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_HOTKEY, TranslateMessage, WM_KEYDOWN, WM_KEYUP, WM_MEASUREITEM, WM_PAINT, WM_QUIT, WM_SETFONT, WM_SIZE,
-    WM_ERASEBKGND,
-    WM_SETFOCUS, WM_KILLFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_IME_STARTCOMPOSITION, WM_IME_ENDCOMPOSITION,
-    WNDCLASSEXW, WS_CHILD, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    SPI_GETCARETTIMEOUT, SwitchToThisWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, TranslateMessage, WM_KEYDOWN, WM_KEYUP,
+    WM_PAINT, WM_QUIT, WM_SETFONT, WM_SIZE, WM_ERASEBKGND, WM_SETFOCUS, WM_KILLFOCUS,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_IME_STARTCOMPOSITION, WM_IME_ENDCOMPOSITION, WNDCLASSEXW,
+    WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 // 静态控件样式（windows-sys 放在 SystemServices，未启用该 feature，这里按 WinUser.h 取值）
@@ -176,6 +169,9 @@ const TIMER_SCROLL: usize = 5;
 const TIMER_TRIM: usize = 7;
 const TIMER_COPY_FEEDBACK: usize = 8;
 const TIMER_CARET_BLINK: usize = 9;
+/// 使用记录延迟合并写盘（毫秒）：连续启动多个条目时只写一次磁盘。
+const TIMER_USAGE_SAVE: usize = 10;
+const USAGE_SAVE_DELAY_MS: u32 = 1200;
 const COPY_FEEDBACK_MS: u32 = 1300;
 const TRIM_IDLE_MS: u32 = 900;
 /// Everything 旧版 WM_COPYDATA 回复超时（毫秒）：超时后释放等待状态并提示，不永久停在“正在搜索”。
@@ -201,10 +197,13 @@ const IDM_EXIT: usize = 1002;
 const IDM_LOCK: usize = 1003;
 const IDM_SETTINGS: usize = 1004;
 const IDM_WEB: usize = 1005;
+const IDM_CLEAR_USAGE: usize = 1006;
 const IDM_SORT_BASE: usize = 1100;
 const IDM_EXCLUDE: usize = 1200;
 const TIMER_RELOAD: usize = 1;
 const WM_CLOSE: u32 = 0x0010;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_NCDESTROY: u32 = 0x0082;
 // Shell 5.0+ 通知区域键盘激活通知（shellapi.h）
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -572,6 +571,8 @@ static mut SETTINGS_HWND: isize = 0;
 static mut SETTINGS_CLASS_REGISTERED: bool = false;
 /// 设置窗口正在关闭：此期间主窗口失焦不得自动隐藏（否则关闭设置后主窗口也消失）。
 static mut IN_SETTINGS_CLOSE: bool = false;
+/// 自建主题弹出菜单打开期间为 true：避免主窗口因失活被自动隐藏（关闭菜单后再恢复前台）。
+static POPUP_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// 设置窗口刚关闭的时间：关闭后的短暂时间内同样不让失焦自动隐藏主窗口
 /// （关闭顶层窗口时系统可能异步投递 WA_INACTIVE，晚于关闭流程到达）。
 static mut SETTINGS_CLOSED_AT: Option<Instant> = None;
@@ -637,6 +638,8 @@ pub struct ListRowView {
 /// 运行态：Catalog 快照、当前结果与窗口句柄。
 pub struct App {
     pub catalog: Catalog,
+    /// 使用习惯记录（独立 usage.json，不进入 Catalog / SearchIndex）。
+    pub usage: UsageStore,
     pub max_results: usize,
     pub file_backend: FileBackend,
     /// 本地文件结果排序方式（相关度 / 名称 / 修改日期 / 创建日期 / 大小）。
@@ -2234,36 +2237,433 @@ unsafe fn tray_remove(hwnd: HWND, app: &mut App) {
     app.tray_added = false;
 }
 
-/// 托盘右键菜单的临时可见 owner：MS Learn 要求 TrackPopupMenu 前 owner 必须是前台窗口，
-/// 否则点击菜单外部不会收起；隐藏的主窗口无法成为前台，因此建一个屏幕外 1×1 弹窗。
-/// 同时为 owner 打开深色窗口主题（uxtheme 未文档化序号接口，失败则按系统默认样式降级）。
-unsafe fn create_menu_owner() -> HWND {
-    let class = wide("QuickLaunchMenuOwner");
+/// 自建主题弹出菜单（代替系统 #32768 菜单，避免系统灰边/默认菜单样式破坏主题）。
+struct PopupMenuItem {
+    id: usize,
+    label: String,
+    checked: bool,
+    separator: bool,
+}
+
+struct PopupMenuRuntime {
+    items: Vec<PopupMenuItem>,
+    dpi: u32,
+    rows: Vec<RECT>,
+    selected: i32,
+    result: usize,
+    closed: bool,
+    hover_tracking: bool,
+}
+
+unsafe fn current_menu_dpi() -> u32 {
+    let app = APP_PTR as *mut App;
+    if !app.is_null() {
+        let dpi = (*app).dpi;
+        if dpi >= 96 {
+            return dpi;
+        }
+    }
+    let dpi = GetDpiForSystem();
+    if dpi == 0 { 96 } else { dpi.max(96) }
+}
+
+unsafe fn menu_label_width(dpi: u32, label: &str) -> i32 {
+    let dc = CreateCompatibleDC(ptr::null_mut());
+    if dc.is_null() {
+        return px(dpi, 150.0);
+    }
+    let old = SelectObject(dc, FONT_LIST as HGDIOBJ);
+    let w = wide(label);
+    let mut sz: SIZE = zeroed();
+    let ok = GetTextExtentPoint32W(dc, w.as_ptr(), w.len().saturating_sub(1) as i32, &mut sz);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    if ok == 0 { px(dpi, 150.0) } else { sz.cx }
+}
+
+struct PopupMenuBuilder {
+    items: Vec<PopupMenuItem>,
+}
+
+impl PopupMenuBuilder {
+    fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    fn add_item(&mut self, id: usize, label: &str, checked: bool) {
+        self.items.push(PopupMenuItem {
+            id,
+            label: label.to_string(),
+            checked,
+            separator: false,
+        });
+    }
+
+    fn add_separator(&mut self) {
+        self.items.push(PopupMenuItem {
+            id: 0,
+            label: String::new(),
+            checked: false,
+            separator: true,
+        });
+    }
+
+    /// 在指定屏幕坐标弹出菜单并阻塞到选择/关闭，返回命中的命令 ID（0 表示取消）。
+    unsafe fn show(self, owner: HWND, x: i32, y: i32) -> usize {
+        if self.items.is_empty() {
+            return 0;
+        }
+        let dpi = current_menu_dpi();
+        let pad_x = px(dpi, 6.0);
+        let pad_y = px(dpi, 6.0);
+        let row_h = px(dpi, 34.0);
+        let sep_h = px(dpi, 9.0);
+        let mut rows: Vec<RECT> = Vec::with_capacity(self.items.len());
+        let mut content_w = px(dpi, 164.0);
+        let mut cy = pad_y;
+        for item in &self.items {
+            let h = if item.separator { sep_h } else { row_h };
+            rows.push(RECT {
+                left: pad_x,
+                top: cy,
+                right: 0,
+                bottom: cy + h,
+            });
+            if !item.separator {
+                let w = px(dpi, 28.0) + menu_label_width(dpi, &item.label) + px(dpi, 12.0);
+                content_w = content_w.max(w);
+            }
+            cy += h;
+        }
+        let width = content_w + pad_x * 2;
+        let height = cy + pad_y;
+        for r in rows.iter_mut() {
+            r.right = width - pad_x;
+        }
+
+        // 贴着光标弹出，但完整限制在目标显示器工作区内。
+        let mut wx = x;
+        let mut wy = y;
+        let probe = POINT { x, y };
+        let mon = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            let wa = mi.rcWork;
+            if wx + width > wa.right {
+                wx = (wa.right - width).max(wa.left);
+            }
+            if wy + height > wa.bottom {
+                wy = (wa.bottom - height).max(wa.top);
+            }
+            if wx < wa.left {
+                wx = wa.left;
+            }
+            if wy < wa.top {
+                wy = wa.top;
+            }
+        }
+
+        let class = popup_menu_class();
+        let hinst = GetModuleHandleW(ptr::null());
+        let mut rt = Box::new(PopupMenuRuntime {
+            items: self.items,
+            dpi,
+            rows,
+            selected: -1,
+            result: 0,
+            closed: false,
+            hover_tracking: false,
+        });
+        let rt_ptr = &mut *rt as *mut PopupMenuRuntime;
+        POPUP_MENU_OPEN.store(true, Ordering::SeqCst);
+        let title = wide("");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            wx,
+            wy,
+            width,
+            height,
+            owner,
+            ptr::null_mut(),
+            hinst,
+            rt_ptr as *mut std::ffi::c_void,
+        );
+        if hwnd.is_null() {
+            POPUP_MENU_OPEN.store(false, Ordering::SeqCst);
+            return 0;
+        }
+        let radius = px(dpi, 10.0);
+        let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+        if !rgn.is_null() {
+            // SetWindowRgn 成功后区域归系统所有，不要 DeleteObject。
+            SetWindowRgn(hwnd, rgn, 1);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            wx,
+            wy,
+            width,
+            height,
+            SWP_SHOWWINDOW,
+        );
+        if GetForegroundWindow() != hwnd {
+            // 托盘图标右键等后台场景直接 SetForegroundWindow 可能被前台锁拦下，沿用主窗口的激活兜底。
+            activate_window(hwnd, hwnd);
+        }
+        SetFocus(hwnd);
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, ptr::null(), 0);
+        UpdateWindow(hwnd);
+
+        let mut msg: MSG = zeroed();
+        while !rt.closed {
+            let got = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if got <= 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let result = rt.result;
+        if !rt.closed {
+            DestroyWindow(hwnd);
+        }
+        POPUP_MENU_OPEN.store(false, Ordering::SeqCst);
+        if IsWindowVisible(owner) != 0 {
+            SetForegroundWindow(owner);
+        }
+        // rt（Box）在此随作用域正常释放；不要再手动 Box::from_raw 造成双重释放。
+        result
+    }
+}
+
+unsafe fn popup_menu_class() -> Vec<u16> {
+    let class = wide("QuickLaunchPopupMenu");
     let hinst = GetModuleHandleW(ptr::null());
     let mut wc: WNDCLASSEXW = zeroed();
     wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-    wc.lpfnWndProc = Some(DefWindowProcW);
+    // CS_VREDRAW | CS_HREDRAW | CS_DROPSHADOW
+    wc.style = 0x0001 | 0x0002 | 0x0002_0000;
+    wc.lpfnWndProc = Some(popup_menu_wnd_proc);
     wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
     wc.lpszClassName = class.as_ptr();
-    let _ = RegisterClassExW(&wc); // 已注册时返回 0（ERROR_CLASS_ALREADY_EXISTS），忽略即可
-    let owner = CreateWindowExW(
-        WS_EX_TOOLWINDOW,
-        class.as_ptr(),
-        class.as_ptr(),
-        WS_POPUP,
-        -32000,
-        -32000,
-        1,
-        1,
-        ptr::null_mut(),
-        ptr::null_mut(),
-        hinst,
-        ptr::null_mut(),
-    );
-    if !owner.is_null() {
-        allow_dark_window(owner);
+    let _ = RegisterClassExW(&wc);
+    class
+}
+
+fn popup_hit_item(rt: &PopupMenuRuntime, pt: &POINT) -> i32 {
+    for (i, row) in rt.rows.iter().enumerate() {
+        if pt.x >= row.left
+            && pt.x < row.right
+            && pt.y >= row.top
+            && pt.y < row.bottom
+            && !rt.items[i].separator
+        {
+            return i as i32;
+        }
     }
-    owner
+    -1
+}
+
+fn popup_move_selection(rt: &mut PopupMenuRuntime, delta: i32) {
+    let n = rt.items.len() as i32;
+    if n <= 0 {
+        return;
+    }
+    let mut idx = if rt.selected < 0 {
+        if delta > 0 { -1 } else { 0 }
+    } else {
+        rt.selected
+    };
+    for _ in 0..n {
+        idx = (idx + delta).rem_euclid(n);
+        if !rt.items[idx as usize].separator {
+            rt.selected = idx;
+            break;
+        }
+    }
+}
+
+unsafe fn paint_popup_menu(hwnd: HWND, rt: &PopupMenuRuntime) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let dpi = rt.dpi;
+    FillRect(hdc, &rc, BRUSH_CARD as HBRUSH);
+    ui_stroke_round(hdc, rc, px(dpi, 10.0), BRUSH_CARD, PEN_CARD_BORDER);
+    for (i, item) in rt.items.iter().enumerate() {
+        let row = rt.rows[i];
+        if item.separator {
+            let cy = (row.top + row.bottom) / 2;
+            let line = RECT {
+                left: row.left + px(dpi, 12.0),
+                top: cy,
+                right: row.right - px(dpi, 12.0),
+                bottom: cy + 1,
+            };
+            FillRect(hdc, &line, BRUSH_DIVIDER as HBRUSH);
+            continue;
+        }
+        if rt.selected == i as i32 {
+            ui_stroke_round(hdc, row, px(dpi, 8.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
+        }
+        let mut tr = row;
+        tr.left += px(dpi, 28.0);
+        tr.right -= px(dpi, 12.0);
+        if item.checked {
+            let mut cr = row;
+            cr.left += px(dpi, 8.0);
+            cr.right = tr.left;
+            st_text(
+                hdc,
+                FONT_HINT,
+                COLOR_ACCENT,
+                "✓",
+                &mut cr,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+            );
+        }
+        st_text(
+            hdc,
+            FONT_LIST,
+            COLOR_TEXT,
+            &item.label,
+            &mut tr,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+        );
+    }
+    EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn popup_menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        let rt = (*cs).lpCreateParams as *mut PopupMenuRuntime;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, rt as isize);
+        return 0;
+    }
+    let rt = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupMenuRuntime;
+    if rt.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_popup_menu(hwnd, &*rt);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let idx = popup_hit_item(&*rt, &pt);
+            if idx != (*rt).selected {
+                (*rt).selected = idx;
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            if !(*rt).hover_tracking {
+                (*rt).hover_tracking = true;
+                let mut tme: TRACKMOUSEEVENT = zeroed();
+                tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&mut tme);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            (*rt).hover_tracking = false;
+            if (*rt).selected >= 0 {
+                (*rt).selected = -1;
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            if pt.x < rc.left || pt.y < rc.top || pt.x >= rc.right || pt.y >= rc.bottom {
+                (*rt).closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let idx = popup_hit_item(&*rt, &pt);
+            if idx >= 0 {
+                let r = &mut *rt;
+                r.result = r.items[idx as usize].id;
+                r.closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u16;
+            if vk == VK_ESCAPE {
+                (*rt).closed = true;
+                DestroyWindow(hwnd);
+            } else if vk == VK_DOWN {
+                popup_move_selection(&mut *rt, 1);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if vk == VK_UP {
+                popup_move_selection(&mut *rt, -1);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if vk == VK_RETURN {
+                let r = &mut *rt;
+                if r.selected >= 0 {
+                    r.result = r.items[r.selected as usize].id;
+                }
+                r.closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) as u32 == WA_INACTIVE && !(*rt).closed {
+                (*rt).closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            if !(*rt).closed {
+                (*rt).closed = true;
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            (*rt).closed = true;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 /// 启动时强制本进程使用深色应用模式（Win10 1903+ / Win11 uxtheme 序号导出）：
@@ -2323,53 +2723,23 @@ unsafe fn allow_dark_window(hwnd: HWND) {
 unsafe fn show_tray_menu(hwnd: HWND) {
     let app_ptr = APP_PTR as *mut App;
     let pinned = !app_ptr.is_null() && (*app_ptr).pinned;
-    let menu = OwnedMenu::from_raw(CreatePopupMenu());
-    if menu.raw().is_null() {
-        return;
-    }
-    let open = wide("打开搜索");
-    let lock = wide(if pinned { "取消锁定常显" } else { "锁定常显" });
-    let settings = wide("设置…");
-    let web_entry = wide("管理网页（程序与网址）");
-    let exit = wide("退出");
-    AppendMenuW(menu.raw(), MF_STRING, IDM_SHOW, open.as_ptr());
-    AppendMenuW(
-        menu.raw(),
-        MF_STRING | if pinned { MF_CHECKED } else { 0 },
+    let mut menu = PopupMenuBuilder::new();
+    menu.add_item(IDM_SHOW, "打开搜索", false);
+    menu.add_item(
         IDM_LOCK,
-        lock.as_ptr(),
+        if pinned { "取消锁定常显" } else { "锁定常显" },
+        pinned,
     );
-    AppendMenuW(menu.raw(), MF_STRING, IDM_SETTINGS, settings.as_ptr());
-    AppendMenuW(menu.raw(), MF_STRING, IDM_WEB, web_entry.as_ptr());
-    AppendMenuW(menu.raw(), MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(menu.raw(), MF_STRING, IDM_EXIT, exit.as_ptr());
+    menu.add_item(IDM_SETTINGS, "设置…", false);
+    menu.add_item(IDM_WEB, "管理网页（程序与网址）", false);
+    menu.add_separator();
+    menu.add_item(IDM_CLEAR_USAGE, "清空使用记录", false);
+    menu.add_separator();
+    menu.add_item(IDM_EXIT, "退出", false);
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
-    // MS Learn TrackPopupMenu 备注：owner 必须先成为前台窗口，并在菜单关闭后 PostMessage(WM_NULL)
-    // 强制任务切回本应用，避免第二次右键时菜单闪一下就消失。
-    let owner = create_menu_owner();
-    let menu_owner = if !owner.is_null() {
-        ShowWindow(owner, SW_SHOWNOACTIVATE);
-        SetForegroundWindow(owner);
-        owner
-    } else {
-        SetForegroundWindow(hwnd);
-        hwnd
-    };
-    let cmd = TrackPopupMenuEx(
-        menu.raw(),
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x,
-        pt.y,
-        menu_owner,
-        ptr::null(),
-    );
-    drop(menu);
-    PostMessageW(menu_owner, WM_NULL, 0, 0);
-    if !owner.is_null() {
-        DestroyWindow(owner);
-    }
-    match cmd as usize {
+    let cmd = menu.show(hwnd, pt.x, pt.y);
+    match cmd {
         IDM_SHOW => {
             if !app_ptr.is_null() {
                 show_launcher(hwnd, &mut *app_ptr);
@@ -2384,6 +2754,23 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         IDM_SETTINGS => open_settings(hwnd),
         IDM_WEB => {
             let _ = open_web_dashboard();
+        }
+        IDM_CLEAR_USAGE => {
+            if !app_ptr.is_null() {
+                let msg = wide("将清空所有应用与网址的使用习惯记录，常用排序会恢复为默认顺序。是否继续？");
+                let title = wide("QuickLaunch");
+                let answer = MessageBoxW(
+                    hwnd,
+                    msg.as_ptr(),
+                    title.as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION,
+                );
+                if answer == IDYES {
+                    let _ = (*app_ptr).usage.clear_and_save();
+                    refresh_list(&mut *app_ptr);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
         }
         IDM_EXIT => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -4163,61 +4550,29 @@ unsafe fn show_result_context_menu(hwnd: HWND, app: &mut App, idx: usize) {
     if count > 26 {
         short.push('…');
     }
-    let label = wide(&format!("排除「{short}」（不再显示）"));
-    let menu = OwnedMenu::from_raw(CreatePopupMenu());
-    if menu.raw().is_null() {
-        return;
-    }
-    AppendMenuW(menu.raw(), MF_STRING, IDM_EXCLUDE, label.as_ptr());
+    let label = format!("排除「{short}」（不再显示）");
+    let mut menu = PopupMenuBuilder::new();
+    menu.add_item(IDM_EXCLUDE, &label, false);
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
-    SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenuEx(
-        menu.raw(),
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x,
-        pt.y,
-        hwnd,
-        ptr::null(),
-    );
-    drop(menu);
-    PostMessageW(hwnd, WM_NULL, 0, 0);
-    if cmd as usize == IDM_EXCLUDE {
+    let cmd = menu.show(hwnd, pt.x, pt.y);
+    if cmd == IDM_EXCLUDE {
         exclude_result_at(app, idx);
     }
 }
 
 unsafe fn show_file_sort_menu(hwnd: HWND, app: &mut App) {
-    let menu = OwnedMenu::from_raw(CreatePopupMenu());
-    if menu.raw().is_null() {
-        return;
-    }
+    let mut menu = PopupMenuBuilder::new();
     for (i, (sort, label)) in FILE_SORT_OPTIONS.iter().enumerate() {
-        let w = wide(label);
-        AppendMenuW(
-            menu.raw(),
-            MF_STRING | if app.file_sort == *sort { MF_CHECKED } else { 0 },
-            IDM_SORT_BASE + i,
-            w.as_ptr(),
-        );
+        menu.add_item(IDM_SORT_BASE + i, label, app.file_sort == *sort);
     }
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
-    SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenuEx(
-        menu.raw(),
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x,
-        pt.y + px(app.dpi, 6.0),
-        hwnd,
-        ptr::null(),
-    );
-    drop(menu);
-    PostMessageW(hwnd, WM_NULL, 0, 0);
+    let cmd = menu.show(hwnd, pt.x, pt.y + px(app.dpi, 6.0));
     let chosen = FILE_SORT_OPTIONS
         .iter()
         .enumerate()
-        .find(|(i, _)| IDM_SORT_BASE + *i == cmd as usize)
+        .find(|(i, _)| IDM_SORT_BASE + *i == cmd)
         .map(|(_, (sort, _))| *sort);
     if let Some(sort) = chosen {
         if sort != app.file_sort {
@@ -5243,9 +5598,10 @@ unsafe fn refresh_list(app: &mut App) {
         return;
     }
 
+    let now = unix_now();
     let results: Vec<ScoredItem> = app
         .catalog
-        .search(&query)
+        .search_with_usage(&query, Some(app.usage.log()), now)
         .into_iter()
         .take(app.max_results)
         .collect();
@@ -5570,7 +5926,8 @@ unsafe fn select_list_row(app: &mut App, idx: usize) {
 }
 
 /// 启动当前选中条目（未选中时取第一条）；成功后隐藏窗口。
-unsafe fn activate_selection(app: &App) {
+/// 只记录成功的 Program / Url 启动，不记录搜索词、键盘输入或本地文件浏览。
+unsafe fn activate_selection(app: &mut App) {
     let Some(idx) = selected_result_index(app) else {
         return;
     };
@@ -5578,7 +5935,15 @@ unsafe fn activate_selection(app: &App) {
         return;
     };
     let target = scored.item.fact.target.clone();
-    if launch(&target, scored.item.fact.kind).is_ok() {
+    let kind = scored.item.fact.kind;
+    let item_id = scored.item.fact.id.0.clone();
+    if launch(&target, kind).is_ok() {
+        if matches!(kind, EntryKind::Program | EntryKind::Url) {
+            app.usage.record(&item_id, unix_now());
+            if !app.hwnd.is_null() {
+                SetTimer(app.hwnd, TIMER_USAGE_SAVE, USAGE_SAVE_DELAY_MS, None);
+            }
+        }
         hide_launcher(app.hwnd);
     }
 }
@@ -6007,7 +6372,7 @@ unsafe extern "system" fn edit_proc(
     if msg == WM_KEYDOWN {
         match wparam as u16 {
             VK_RETURN => {
-                activate_selection(app_ref);
+                activate_selection(&mut *app);
                 return 0;
             }
             VK_DOWN => {
@@ -12139,7 +12504,7 @@ unsafe extern "system" fn wnd_proc_inner(
                         let files_mode = (*app).search_mode == SearchMode::Files;
                         if let Some(btns) = l.preview_buttons(dpi, files_mode) {
                             if point_in_rect(&pt, &btns.open) {
-                                activate_selection(&*app);
+                                activate_selection(&mut *app);
                                 SetFocus((*app).edit);
                                 return 0;
                             }
@@ -12185,7 +12550,7 @@ unsafe extern "system" fn wnd_proc_inner(
                 };
                 if let Some(idx) = list_row_hit(&*app, &pt) {
                     select_list_row(&mut *app, idx);
-                    activate_selection(&*app);
+                    activate_selection(&mut *app);
                     return 0;
                 }
             }
@@ -12220,6 +12585,7 @@ unsafe extern "system" fn wnd_proc_inner(
                 .unwrap_or(false);
             if state == WA_INACTIVE
                 && !pinned
+                && !POPUP_MENU_OPEN.load(Ordering::SeqCst)
                 && !IN_SETTINGS_CLOSE
                 && !just_closed_settings
                 && IsWindowVisible(hwnd) != 0
@@ -12292,6 +12658,12 @@ unsafe extern "system" fn wnd_proc_inner(
                 if !app.is_null() {
                     (*app).copy_feedback_until = None;
                     InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            } else if wparam == TIMER_USAGE_SAVE {
+                KillTimer(hwnd, TIMER_USAGE_SAVE);
+                let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+                if !app.is_null() {
+                    let _ = (*app).usage.save_if_dirty();
                 }
             } else if wparam == TIMER_RELOAD {
                 check_external_reload(hwnd);
@@ -12563,6 +12935,7 @@ unsafe extern "system" fn wnd_proc_inner(
         WM_DESTROY => {
             UnregisterHotKey(hwnd, HOTKEY_ID);
             KillTimer(hwnd, TIMER_CARET_BLINK);
+            KillTimer(hwnd, TIMER_USAGE_SAVE);
             KillTimer(hwnd, TIMER_FILE_RETRY);
             KillTimer(hwnd, TIMER_PREVIEW);
             KillTimer(hwnd, TIMER_FILE_SEARCH);
@@ -12580,6 +12953,7 @@ unsafe extern "system" fn wnd_proc_inner(
             let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
             if !app.is_null() {
                 let a = &mut *app;
+                let _ = a.usage.save_if_dirty();
                 a.wheel_timer_active = false;
                 tray_remove(hwnd, a);
                 let old_preview = std::mem::replace(&mut a.preview_content, PreviewContent::None);

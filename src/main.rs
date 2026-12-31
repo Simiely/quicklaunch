@@ -15,6 +15,7 @@ mod provider;
 mod repository;
 mod ui;
 mod updater;
+mod usage;
 mod web;
 
 use core::provider::collect_all;

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::item::{Annotation, Fact, Item, ItemId};
 use crate::core::query::{ScoredItem, SearchIndex};
+use crate::core::usage::UsageLog;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
@@ -145,6 +146,17 @@ impl Catalog {
     /// 查询入口：复用预计算索引，键击时不再逐条重算拼音/缩写。
     pub fn search(&self, query: &str) -> Vec<ScoredItem> {
         self.current_search_index().search(&self.items, query)
+    }
+
+    /// 带使用习惯加分的查询；使用记录不进入 SearchIndex，因此记录变化不触发索引重建。
+    pub fn search_with_usage(
+        &self,
+        query: &str,
+        usage: Option<&UsageLog>,
+        now: u64,
+    ) -> Vec<ScoredItem> {
+        self.current_search_index()
+            .search_with_usage(&self.items, query, usage, now)
     }
 
     pub fn len(&self) -> usize {

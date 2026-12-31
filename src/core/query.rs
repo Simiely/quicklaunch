@@ -9,6 +9,7 @@
 //! - 含通配符/Everything 语法的查询保留后端顺序，不在这里按字面重排。
 
 use crate::core::item::{EntryKind, Item};
+use crate::core::usage::UsageLog;
 use pinyin::ToPinyinMulti;
 
 /// 单条查询结果：条目 + 命中分数（越大越靠前）。
@@ -442,6 +443,17 @@ impl SearchIndex {
     /// - 注解 `pinned = true` 的条目始终排在最前。
     /// - 其余先按分数降序，同分按 `sort_order` 升序（越小越靠前），再按名称稳定排序。
     pub fn search(&self, items: &[Item], query: &str) -> Vec<ScoredItem> {
+        self.search_with_usage(items, query, None, 0)
+    }
+
+    /// 带使用习惯加分的查询：空查询保持当前默认顺序，不启用使用加分。
+    pub fn search_with_usage(
+        &self,
+        items: &[Item],
+        query: &str,
+        usage: Option<&UsageLog>,
+        now: u64,
+    ) -> Vec<ScoredItem> {
         let q = lower(query);
         let mut out: Vec<ScoredItem> = Vec::new();
         if q.is_empty() {
@@ -473,9 +485,36 @@ impl SearchIndex {
             }
         }
 
-        sort_scored(&mut out);
+        if q.is_empty() || usage.is_none() {
+            sort_scored(&mut out);
+        } else {
+            sort_scored_with_usage(&mut out, usage.unwrap(), now);
+        }
         out
     }
+}
+
+/// 使用习惯排序：置顶 → final 降序 → base 降序 → sort_order 升序 → 名称字典序。
+/// 先把每条目的 final 算好，避免在比较器里重复查表。
+fn sort_scored_with_usage(out: &mut Vec<ScoredItem>, usage: &UsageLog, now: u64) {
+    let mut keyed: Vec<(u32, ScoredItem)> = out
+        .drain(..)
+        .map(|s| {
+            let bonus = usage.bonus_for(&s.item.fact.id.0, now);
+            (s.score.saturating_add(bonus), s)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        b.1.item
+            .annotation
+            .pinned
+            .cmp(&a.1.item.annotation.pinned)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.score.cmp(&a.1.score))
+            .then_with(|| a.1.item.annotation.sort_order.cmp(&b.1.item.annotation.sort_order))
+            .then_with(|| a.1.item.display_name().cmp(b.1.item.display_name()))
+    });
+    out.extend(keyed.into_iter().map(|(_, s)| s));
 }
 
 fn sort_scored(out: &mut [ScoredItem]) {
@@ -984,6 +1023,68 @@ mod tests {
         assert_eq!(search(&items, "GITHUB.COM/SIMIELY").len(), 1);
         assert!(search(&items, "gitlab.com").is_empty());
         assert_eq!(search(&items, "代码托管").len(), 1);
+    }
+
+    #[test]
+    fn usage_bonus_reorders_ties_but_never_beats_better_match() {
+        let items = vec![
+            item("Photoshop", Annotation::default()),
+            item("PhotoShop", Annotation::default()),
+        ];
+        let mut usage = UsageLog::default();
+        usage.record(&items[1].fact.id.0, 100);
+        let now = 100 + 100;
+        let ranked: Vec<String> = SearchIndex::build(&items)
+            .search_with_usage(&items, "photo", Some(&usage), now)
+            .into_iter()
+            .map(|s| s.item.fact.name.clone())
+            .collect();
+        assert_eq!(ranked, vec!["PhotoShop".to_string(), "Photoshop".to_string()]);
+
+        // 精确前缀 100 与弱命中 60 分差远大于 10 分加分：常用的弱命中不能反超更好匹配。
+        let items = vec![item("abc", Annotation::default()), item("xabc", Annotation::default())];
+        let mut usage = UsageLog::default();
+        usage.record(&items[1].fact.id.0, 100);
+        let ranked: Vec<String> = SearchIndex::build(&items)
+            .search_with_usage(&items, "abc", Some(&usage), now)
+            .into_iter()
+            .map(|s| s.item.fact.name.clone())
+            .collect();
+        assert_eq!(ranked, vec!["abc".to_string(), "xabc".to_string()]);
+    }
+
+    #[test]
+    fn usage_bonus_not_applied_to_empty_query_or_pinned() {
+        let pinned = Item {
+            fact: Fact {
+                id: ItemId::new("shortcut", "pinned"),
+                kind: EntryKind::Program,
+                name: "zeta".to_string(),
+                target: "C:\\zeta.exe".to_string(),
+                source: "shortcut".to_string(),
+                keywords: vec![],
+            },
+            annotation: Annotation { pinned: true, ..Default::default() },
+        };
+        let items = vec![pinned, item("alpha", Annotation::default())];
+        let mut usage = UsageLog::default();
+        usage.record(&items[1].fact.id.0, 100);
+        let now = 200;
+        let idx = SearchIndex::build(&items);
+        let empty: Vec<String> = idx
+            .search_with_usage(&items, "", Some(&usage), now)
+            .into_iter()
+            .map(|s| s.item.fact.name.clone())
+            .collect();
+        assert_eq!(empty, vec!["zeta".to_string(), "alpha".to_string()]);
+
+        let ranked: Vec<String> = idx
+            .search_with_usage(&items, "a", Some(&usage), now)
+            .into_iter()
+            .map(|s| s.item.fact.name.clone())
+            .collect();
+        // alpha 前缀命中更高且常用，仍排在 pinned 之后
+        assert_eq!(ranked, vec!["zeta".to_string(), "alpha".to_string()]);
     }
 
     fn reference_search(items: &[Item], query: &str) -> Vec<(String, u32)> {

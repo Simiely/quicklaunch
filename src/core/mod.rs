@@ -3,6 +3,7 @@ pub mod item;
 pub mod preview;
 pub mod provider;
 pub mod query;
+pub mod usage;
 
 pub use catalog::Catalog;
 pub use item::{Annotation, EntryKind, Fact, Item, ItemId};

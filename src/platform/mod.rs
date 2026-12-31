@@ -39,6 +39,7 @@ pub fn run(
     catalog.warm_search_index();
     let app = win::App {
         catalog,
+        usage: crate::usage::UsageStore::load(),
         max_results: clamp_max_results(search.max_results),
         file_backend: search.file_backend,
         file_sort: search.file_sort,
