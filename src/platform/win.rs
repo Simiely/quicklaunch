@@ -7786,6 +7786,13 @@ unsafe fn apply_hotkey_runtime(main: HWND, modifiers: &[String], key: &str) -> R
     }
 }
 
+/// 快捷方式扫描来源是否改变：开始菜单、桌面、附加目录。`url_file` 只影响网址来源，不参与快捷方式扫描。
+fn shortcut_scan_sources_changed(old: &ScanConfig, new: &ScanConfig) -> bool {
+    old.start_menu != new.start_menu
+        || old.desktop != new.desktop
+        || old.extra_folders != new.extra_folders
+}
+
 /// 保存设置：写回 config.toml / urls.json，并热更新主窗口（热键、结果数、目录扫描、网址与图标）。
 unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), String> {
     let _ = hwnd;
@@ -7882,8 +7889,15 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         },
     };
     // 扫描在事务锁外执行，避免长时间持有状态锁；随后配置、网址、快捷方式一次事务提交。
+    // 扫描来源（开始菜单 / 桌面 / 附加目录）未改变时直接复用启动时已对账的快捷方式结果，
+    // 避免每次保存其它设置都在 UI 线程同步重扫快捷方式；改了扫描来源才重新扫描。
+    let scan_sources_changed = before
+        .as_ref()
+        .map(|s| shortcut_scan_sources_changed(&s.config.scan, &new_cfg.scan))
+        .unwrap_or(true);
     let roots: Vec<PathBuf> = st.extra_folders.iter().map(PathBuf::from).collect();
-    let short_facts = scan_shortcuts(&roots, st.start_menu, st.desktop);
+    let short_facts = scan_sources_changed
+        .then(|| scan_shortcuts(&roots, st.start_menu, st.desktop));
     let new_urls = st.url_entries.clone();
     let old_startup = before.as_ref().map(|s| s.config.startup.with_windows);
     let old_hotkey = before.map(|s| s.config.hotkey);
@@ -7907,13 +7921,20 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         }
         return Err(format!("开机自启设置未生效，设置未保存：{e}"));
     }
-    // 设置保存是一次显式提交，始终落盘；事务直接回传提交后的状态，避免写后再读一次。
+    // 只有配置、网址或快捷方式确有变化时才写盘；完全无变化的保存不再递增 revision、不触发重载。
+    // 事务直接回传提交后的状态，避免写后再读一次。
     let saved_state = match repo.update_ex(|state| {
-        state.config = new_cfg;
+        let mut changed = false;
+        if state.config != new_cfg {
+            state.config = new_cfg;
+            changed = true;
+        }
         state.urls = new_urls;
-        state.reconcile_shortcuts(short_facts);
-        state.reconcile_urls();
-        Ok(((), true))
+        changed |= state.reconcile_urls();
+        if let Some(facts) = short_facts {
+            changed |= state.reconcile_shortcuts(facts);
+        }
+        Ok(((), changed))
     }) {
         Ok((_, state)) => state,
         Err(e) => {
@@ -12791,6 +12812,28 @@ mod tests {
             shortcut_dedupe_key(exe, ""),
             shortcut_dedupe_key(&exe.to_lowercase(), "  ")
         );
+    }
+
+    #[test]
+    fn shortcut_scan_sources_changed_ignores_unrelated_url_file() {
+        let base = ScanConfig {
+            start_menu: true,
+            desktop: true,
+            extra_folders: vec!["C:\\Apps".to_string()],
+            url_file: "urls.json".to_string(),
+        };
+        let mut other = base.clone();
+        assert!(!shortcut_scan_sources_changed(&base, &other));
+        other.url_file = "other-urls.json".to_string();
+        assert!(!shortcut_scan_sources_changed(&base, &other));
+        other.start_menu = false;
+        assert!(shortcut_scan_sources_changed(&base, &other));
+        other = base.clone();
+        other.desktop = false;
+        assert!(shortcut_scan_sources_changed(&base, &other));
+        other = base.clone();
+        other.extra_folders = vec!["C:\\Other".to_string()];
+        assert!(shortcut_scan_sources_changed(&base, &other));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::core::{EntryKind, Fact, ItemId, SourceProvider};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
 pub struct UrlEntry {
     pub name: String,
     pub url: String,

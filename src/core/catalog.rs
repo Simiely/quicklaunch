@@ -1,6 +1,7 @@
 //! Catalog：唯一权威黑板。事实由 Provider 注入，注解在此合并；检索只是对黑板的投影。
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::core::item::{Annotation, Fact, Item, ItemId};
 use crate::core::query::{search, ScoredItem};
@@ -36,11 +37,35 @@ impl Catalog {
         }
     }
 
-    /// 批量注入事实。
+    /// 批量注入事实：先建一次 ID→下标索引，避免逐条线性查找导致 O(n×m)。
+    /// 同批内同一 ID 重复出现时，后一条覆盖前一条并保留已有注解。
     pub fn upsert_facts(&mut self, facts: impl IntoIterator<Item = Fact>) -> bool {
+        let facts: Vec<Fact> = facts.into_iter().collect();
+        if facts.is_empty() {
+            return false;
+        }
+        let mut index: HashMap<ItemId, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.fact.id.clone(), i))
+            .collect();
         let mut changed = false;
         for fact in facts {
-            changed |= self.upsert_fact(fact);
+            if let Some(&i) = index.get(&fact.id) {
+                let existing = &mut self.items[i];
+                if existing.fact != fact {
+                    existing.fact = fact;
+                    changed = true;
+                }
+            } else {
+                index.insert(fact.id.clone(), self.items.len());
+                self.items.push(Item {
+                    fact,
+                    annotation: Annotation::default(),
+                });
+                changed = true;
+            }
         }
         changed
     }
@@ -245,5 +270,37 @@ mod tests {
         catalog.upsert_fact(updated);
 
         assert_eq!(catalog.annotation(&id).unwrap().display_name, Some("记事本".to_string()));
+    }
+
+    #[test]
+    fn bulk_upsert_keeps_annotation_updates_duplicates_and_adds_new() {
+        let mut catalog = Catalog::default();
+        let existing = sample_fact();
+        let id = existing.id.clone();
+        catalog.upsert_fact(existing);
+        assert!(catalog.set_annotation(
+            &id,
+            Annotation {
+                display_name: Some("记事本".to_string()),
+                ..Default::default()
+            },
+        ));
+
+        let mut updated = sample_fact();
+        updated.name = "Notepad++".to_string();
+        let mut duplicate = updated.clone();
+        duplicate.target = "C:\\Windows\\notepad++.exe".to_string();
+        let mut added = sample_fact();
+        added.id = ItemId::new("shortcut", "calc");
+        added.name = "Calculator".to_string();
+        let target = added.target.clone();
+
+        assert!(catalog.upsert_facts(vec![updated, duplicate, added]));
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.get(&id).unwrap().fact.name, "Notepad++");
+        assert_eq!(catalog.get(&id).unwrap().fact.target, "C:\\Windows\\notepad++.exe");
+        assert_eq!(catalog.annotation(&id).unwrap().display_name, Some("记事本".to_string()));
+        assert_eq!(catalog.get(&ItemId::new("shortcut", "calc")).unwrap().fact.target, target);
+        assert!(!catalog.upsert_facts(Vec::new()));
     }
 }

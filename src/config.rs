@@ -20,7 +20,7 @@ pub fn data_dir() -> PathBuf {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct HotkeyConfig {
     /// 修饰键：Alt / Ctrl / Shift / Win。
@@ -29,7 +29,7 @@ pub struct HotkeyConfig {
     pub key: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct ScanConfig {
     pub start_menu: bool,
@@ -129,7 +129,7 @@ pub fn clamp_max_results(value: usize) -> usize {
     value.clamp(1, MAX_RESULTS_LIMIT)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
     pub max_results: usize,
@@ -213,7 +213,7 @@ pub fn parse_glass_tint(raw: &str) -> Option<u32> {
 }
 
 /// 窗口外观设置：模糊效果开关 + 可自定义的磨砂主题色（含透明度）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     pub glass: GlassMode,
@@ -240,7 +240,7 @@ impl AppearanceConfig {
 }
 
 /// 界面显示选项。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// 结果列表是否显示详情第二行（路径/网址 + 标签/备注）。可随时在设置中关闭。
@@ -259,7 +259,7 @@ impl Default for UiConfig {
 }
 
 /// 系统启动行为：登录 Windows 时自动在后台启动 QuickLaunch（写入当前用户 Run 启动项）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StartupConfig {
     pub with_windows: bool,
@@ -272,7 +272,7 @@ impl Default for StartupConfig {
 }
 
 /// Agent 接入总开关：关闭后 `quicklaunch mcp` 拒绝所有请求。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     pub enabled: bool,
@@ -284,7 +284,7 @@ impl Default for AgentConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[allow(dead_code)]
     pub hotkey: HotkeyConfig,

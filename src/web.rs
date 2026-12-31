@@ -2,7 +2,7 @@
 //!
 //! 只监听 127.0.0.1，纯标准库 HTTP/1.1，不引入额外依赖。
 //! `/` 展示全部程序与网页（名称、路径/网址、标签、备注、分组、收藏/隐藏），
-//! `/api/data` 返回 JSON，`/icon?i=N` 返回网址缓存图标。
+//! `/api/data` 返回 JSON（带 ETag，可 304 复用），`/icon?f=<缓存文件>` 返回网址缓存图标。
 //! 页面只读；参数修改由设置窗口或 MCP Agent 完成。
 
 use crate::core::{EntryKind, ItemId};
@@ -75,19 +75,17 @@ pub fn ensure_started() -> u16 {
     port
 }
 
-fn fnv1a(url: &str) -> u64 {
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in url.bytes() {
+    for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
 }
 
-fn url_icon_path(url: &str) -> PathBuf {
-    data_dir()
-        .join("icons")
-        .join(format!("{:016x}.ico", fnv1a(url)))
+fn fnv1a(url: &str) -> u64 {
+    fnv1a_bytes(url.as_bytes())
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -101,14 +99,23 @@ fn host_of(url: &str) -> Option<String> {
     }
 }
 
-fn host_icon_path(host: &str) -> PathBuf {
-    data_dir()
-        .join("icons")
-        .join(format!("host-{:016x}.ico", fnv1a(host)))
+/// 只接受本程序生成的图标缓存文件名：`<16位小写hex>.ico` 或 `host-<16位小写hex>.ico`。
+fn valid_icon_file_name(name: &str) -> bool {
+    fn hex16(s: &str) -> bool {
+        s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    if let Some(rest) = name.strip_suffix(".ico") {
+        if let Some(hex) = rest.strip_prefix("host-") {
+            return hex16(hex);
+        }
+        return hex16(rest);
+    }
+    false
 }
 
-/// 单次请求的图标缓存索引：只枚举一次 icons 目录，避免对每个网址逐条做文件系统 stat。
+/// 单次请求的图标缓存索引：只枚举一次 icons 目录的文件名，避免对每个网址逐条 stat。
 /// 与 favicon 缓存保持一致：先查旧版按完整 URL 的缓存，再查 host 级共享缓存。
+/// 图标 URL 直接携带缓存文件名，`/icon` 无需再读 state.json；响应带 ETag 并短时缓存。
 struct IconIndex {
     files: HashSet<String>,
 }
@@ -119,20 +126,24 @@ impl IconIndex {
         if let Ok(entries) = std::fs::read_dir(data_dir().join("icons")) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
-                    files.insert(name.to_string());
+                    if valid_icon_file_name(name) {
+                        files.insert(name.to_string());
+                    }
                 }
             }
         }
         Self { files }
     }
 
-    fn has_url(&self, url: &str) -> bool {
-        if self.files.contains(&format!("{:016x}.ico", fnv1a(url))) {
-            return true;
+    /// 返回缓存文件名（`<hash>.ico` 或 `host-<hash>.ico`）；优先级与 favicon 回退一致。
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        let url_name = format!("{:016x}.ico", fnv1a(url));
+        if self.files.contains(&url_name) {
+            return Some(url_name);
         }
-        host_of(url)
-            .map(|host| self.files.contains(&format!("host-{:016x}.ico", fnv1a(&host))))
-            .unwrap_or(false)
+        let host = host_of(url)?;
+        let host_name = format!("host-{:016x}.ico", fnv1a(&host));
+        self.files.contains(&host_name).then_some(host_name)
     }
 }
 
@@ -148,7 +159,7 @@ struct ViewItem {
     pinned: bool,
     hidden: bool,
     sort_order: i32,
-    has_icon: bool,
+    icon: Option<String>,
 }
 
 /// 从统一状态仓库的 catalog 生成网页视图；urls 是由 catalog 派生的运行态视图，
@@ -185,6 +196,11 @@ fn collect_items(state: &AppState, icons: &IconIndex) -> Vec<ViewItem> {
                 }
             }
         }
+        let icon = if item.fact.kind == EntryKind::Url {
+            icons.resolve_url(&item.fact.target)
+        } else {
+            None
+        };
         out.push(ViewItem {
             id: item.fact.id.0.clone(),
             kind: kind.to_string(),
@@ -197,7 +213,7 @@ fn collect_items(state: &AppState, icons: &IconIndex) -> Vec<ViewItem> {
             pinned: item.annotation.pinned,
             hidden: item.annotation.hidden,
             sort_order: item.annotation.sort_order,
-            has_icon: item.fact.kind == EntryKind::Url && icons.has_url(&item.fact.target),
+            icon,
         });
     }
 
@@ -222,7 +238,7 @@ fn collect_items(state: &AppState, icons: &IconIndex) -> Vec<ViewItem> {
             pinned: false,
             hidden: false,
             sort_order: 0,
-            has_icon: icons.has_url(&entry.url),
+            icon: icons.resolve_url(&entry.url),
         });
     }
 
@@ -262,7 +278,8 @@ fn build_data_json() -> Result<Value, String> {
                 "group": i.group,
                 "pinned": i.pinned,
                 "hidden": i.hidden,
-                "has_icon": i.has_icon,
+                "has_icon": i.icon.is_some(),
+                "icon": i.icon,
             })
         })
         .collect();
@@ -316,7 +333,26 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         "/api/data" => match build_data_json() {
             Ok(data) => {
                 let body = serde_json::to_vec(&data).unwrap_or_else(|_| b"{}".to_vec());
-                respond(&mut stream, 200, "application/json; charset=utf-8", &body)
+                let etag = format!("\"{:016x}\"", fnv1a_bytes(&body));
+                let extra = format!("ETag: {etag}\r\n");
+                if etag_matches(&req, &etag) {
+                    return respond_with(
+                        &mut stream,
+                        304,
+                        "application/json; charset=utf-8",
+                        b"",
+                        "no-cache",
+                        &extra,
+                    );
+                }
+                respond_with(
+                    &mut stream,
+                    200,
+                    "application/json; charset=utf-8",
+                    &body,
+                    "no-cache",
+                    &extra,
+                )
             }
             Err(e) => {
                 let body = serde_json::to_vec(&json!({ "error": e })).unwrap_or_else(|_| b"{}".to_vec());
@@ -324,27 +360,34 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
             }
         },
         "/icon" => {
-            let idx: Option<usize> = query
+            // 图标 URL 直接携带缓存文件名，这里只做白名单校验后读文件，
+            // 不再为每个图标请求重新读取 state.json、重建整张条目表。
+            let file = query
                 .split('&')
-                .find_map(|kv| kv.strip_prefix("i=").and_then(|v| v.parse().ok()));
-            let icons = IconIndex::load();
-            let items = Repository::from_data_dir()
-                .load()
-                .map(|state| collect_items(&state, &icons))
-                .unwrap_or_default();
-            if let Some(i) = idx {
-                if let Some(item) = items.get(i) {
-                    if item.kind == "url" {
-                        let mut bytes = std::fs::read(url_icon_path(&item.target));
-                        if bytes.is_err() {
-                            if let Some(host) = host_of(&item.target) {
-                                bytes = std::fs::read(host_icon_path(&host));
-                            }
-                        }
-                        if let Ok(bytes) = bytes {
-                            return respond(&mut stream, 200, "image/x-icon", &bytes);
-                        }
+                .find_map(|kv| kv.strip_prefix("f="))
+                .unwrap_or("");
+            if valid_icon_file_name(file) {
+                if let Ok(bytes) = std::fs::read(data_dir().join("icons").join(file)) {
+                    let etag = format!("\"{:016x}\"", fnv1a_bytes(&bytes));
+                    let extra = format!("ETag: {etag}\r\n");
+                    if etag_matches(&req, &etag) {
+                        return respond_with(
+                            &mut stream,
+                            304,
+                            "image/x-icon",
+                            b"",
+                            "private, max-age=60",
+                            &extra,
+                        );
                     }
+                    return respond_with(
+                        &mut stream,
+                        200,
+                        "image/x-icon",
+                        &bytes,
+                        "private, max-age=60",
+                        &extra,
+                    );
                 }
             }
             respond(&mut stream, 404, "text/plain; charset=utf-8", b"Not Found")
@@ -354,20 +397,48 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     }
 }
 
+fn etag_matches(req: &str, etag: &str) -> bool {
+    req.lines().any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        if !name.trim().eq_ignore_ascii_case("if-none-match") {
+            return false;
+        }
+        value.split(',').any(|part| {
+            let part = part.trim();
+            part == etag || part.strip_prefix("W/").map(|v| v == etag).unwrap_or(false)
+        })
+    })
+}
+
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    respond_with(stream, code, ctype, body, "no-store", "")
+}
+
+fn respond_with(
+    stream: &mut TcpStream,
+    code: u16,
+    ctype: &str,
+    body: &[u8],
+    cache_control: &str,
+    extra_headers: &str,
+) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         204 => "No Content",
+        304 => "Not Modified",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        500 => "Internal Server Error",
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\n{extra_headers}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
-    if code != 204 {
+    if code != 204 && code != 304 {
         stream.write_all(body)?;
     }
     let _ = stream.flush();
@@ -545,12 +616,11 @@ function render(){
     list.innerHTML = '<div class="empty">' + (DATA.items.length ? '没有符合条件的条目' : '暂无条目，先在设置里添加网址或扫描快捷方式') + '</div>';
     return;
   }
-  list.innerHTML = items.map((it, idx) => {
-    const realIdx = DATA.items.indexOf(it);
+  list.innerHTML = items.map(it => {
     const kindLabel = it.kind === 'url' ? '网页' : (it.kind === 'program' ? '程序' : '文件');
     let icon;
-    if(it.kind === 'url' && it.has_icon){
-      icon = '<img src="/icon?i=' + realIdx + '" alt="" loading="lazy" onerror="this.remove()">';
+    if(it.kind === 'url' && it.icon){
+      icon = '<img src="/icon?f=' + esc(it.icon) + '" alt="" loading="lazy" onerror="this.remove()">';
     } else if(it.kind === 'url'){
       icon = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/></svg>';
     } else {
@@ -575,11 +645,21 @@ function render(){
       '<div class="acts">' + copyUrl + acts + '</div></div>';
   }).join('');
 }
+let LAST_BODY = '';
 async function load(){
   try{
-    const r = await fetch('/api/data', {cache:'no-store'});
+    const r = await fetch('/api/data', {cache:'no-cache'});
     if(!r.ok) throw new Error(r.status);
-    DATA = await r.json();
+    const text = await r.text();
+    const t = new Date();
+    if(DATA && text === LAST_BODY){
+      $('dot').className = 'dot';
+      $('liveText').textContent = '实时同步 · ' + t.toTimeString().slice(0,8);
+      return;
+    }
+    const parsed = JSON.parse(text);
+    LAST_BODY = text;
+    DATA = parsed;
     const c = DATA.counts;
     $('cAll').textContent = c.all;
     $('hAll').textContent = '置顶 ' + c.pinned + ' · 隐藏 ' + c.hidden;
@@ -588,7 +668,6 @@ async function load(){
     $('cHotkey').textContent = DATA.config.hotkey;
     $('hHotkey').textContent = '最多显示 ' + DATA.config.max_results + ' 条';
     $('dot').className = 'dot';
-    const t = new Date();
     $('liveText').textContent = '实时同步 · ' + t.toTimeString().slice(0,8);
     $('footRight').textContent = '每 5 秒自动刷新 · ' + DATA.web_url;
     render();
@@ -624,5 +703,40 @@ mod tests {
     fn fnv_hash_is_stable() {
         assert_eq!(fnv1a("https://example.com"), fnv1a("https://example.com"));
         assert_ne!(fnv1a("https://a.com"), fnv1a("https://b.com"));
+    }
+
+    #[test]
+    fn icon_file_name_whitelist_rejects_traversal_and_unknown_names() {
+        assert!(valid_icon_file_name("0123456789abcdef.ico"));
+        assert!(valid_icon_file_name("host-0123456789abcdef.ico"));
+        assert!(!valid_icon_file_name("../state.json"));
+        assert!(!valid_icon_file_name("0123456789abcdef.ico/../x"));
+        assert!(!valid_icon_file_name("0123456789ABCDEF.ico"));
+        assert!(!valid_icon_file_name("reload.signal"));
+    }
+
+    #[test]
+    fn icon_index_prefers_url_cache_then_host_cache() {
+        let url = "https://Example.com/path";
+        let url_name = format!("{:016x}.ico", fnv1a(url));
+        let host_name = format!("host-{:016x}.ico", fnv1a(&host_of(url).unwrap()));
+        let mut files = HashSet::new();
+        files.insert(host_name.clone());
+        let index = IconIndex { files };
+        assert_eq!(index.resolve_url(url).as_deref(), Some(host_name.as_str()));
+        let mut files = HashSet::new();
+        files.insert(host_name);
+        files.insert(url_name.clone());
+        let index = IconIndex { files };
+        assert_eq!(index.resolve_url(url).as_deref(), Some(url_name.as_str()));
+    }
+
+    #[test]
+    fn etag_match_supports_exact_and_weak_validators() {
+        let etag = "\"abc\"";
+        assert!(etag_matches("GET /api/data HTTP/1.1\r\nIf-None-Match: \"abc\"\r\n", etag));
+        assert!(etag_matches("If-None-Match: W/\"abc\"", etag));
+        assert!(!etag_matches("If-None-Match: \"def\"", etag));
+        assert!(!etag_matches("X-Other: \"abc\"", etag));
     }
 }
