@@ -643,7 +643,7 @@ footer{margin-top:14px;display:flex;justify-content:space-between;gap:12px;flex-
   </footer>
 </div>
 <script>
-let DATA = null, KIND = 'all';
+let DATA = null, SEARCH_INDEX = [], KIND = 'all', POLL_TIMER = 0, LOADING = false;
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function safeUrl(u){ return /^https?:\/\//i.test(String(u||'')) ? u : ''; }
@@ -663,12 +663,15 @@ function filtered(){
   if(!DATA) return [];
   const q = $('q').value.trim().toLowerCase();
   const showHidden = $('showHidden').checked;
-  return DATA.items.filter(it => {
-    if(KIND !== 'all' && it.kind !== KIND) return false;
-    if(it.hidden && !showHidden) return false;
-    if(!q) return true;
-    return [it.name, it.target, it.note, it.group, it.source, ...(it.tags||[])].join(' ').toLowerCase().includes(q);
-  });
+  const out = [];
+  for(let i = 0; i < DATA.items.length; i++){
+    const it = DATA.items[i];
+    if(KIND !== 'all' && it.kind !== KIND) continue;
+    if(it.hidden && !showHidden) continue;
+    if(q && !SEARCH_INDEX[i].includes(q)) continue;
+    out.push(it);
+  }
+  return out;
 }
 function render(){
   if(!DATA) return;
@@ -682,7 +685,7 @@ function render(){
     const kindLabel = it.kind === 'url' ? '网页' : (it.kind === 'program' ? '程序' : '文件');
     let icon;
     if(it.kind === 'url' && it.icon){
-      icon = '<img src="/icon?f=' + esc(it.icon) + '" alt="" loading="lazy" onerror="this.remove()">';
+      icon = '<img src="/icon?f=' + esc(it.icon) + '" alt="" loading="lazy" decoding="async" onerror="this.remove()">';
     } else if(it.kind === 'url'){
       icon = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/></svg>';
     } else {
@@ -708,7 +711,13 @@ function render(){
   }).join('');
 }
 let LAST_BODY = '';
+function schedulePoll(){
+  clearTimeout(POLL_TIMER);
+  POLL_TIMER = document.hidden ? 0 : setTimeout(load, 5000);
+}
 async function load(){
+  if(LOADING) return;
+  LOADING = true;
   try{
     const r = await fetch('/api/data', {cache:'no-cache'});
     if(!r.ok) throw new Error(r.status);
@@ -722,6 +731,7 @@ async function load(){
     const parsed = JSON.parse(text);
     LAST_BODY = text;
     DATA = parsed;
+    SEARCH_INDEX = parsed.items.map(it => [it.name, it.target, it.note, it.group, it.source, ...(it.tags||[])].join(' ').toLowerCase());
     const c = DATA.counts;
     $('cAll').textContent = c.all;
     $('hAll').textContent = '置顶 ' + c.pinned + ' · 隐藏 ' + c.hidden;
@@ -736,9 +746,16 @@ async function load(){
   }catch(e){
     $('dot').className = 'dot err';
     $('liveText').textContent = '连接中断，重试中…';
+  }finally{
+    LOADING = false;
+    schedulePoll();
   }
 }
-$('q').addEventListener('input', render);
+let FILTER_TIMER = 0;
+$('q').addEventListener('input', () => {
+  clearTimeout(FILTER_TIMER);
+  FILTER_TIMER = setTimeout(render, 60);
+});
 $('showHidden').addEventListener('change', render);
 $('tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-kind]'); if(!b) return;
@@ -750,8 +767,15 @@ $('list').addEventListener('click', e => {
   const b = e.target.closest('button[data-copy]'); if(!b) return;
   copyText(b.dataset.copy || '', b);
 });
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden){
+    clearTimeout(POLL_TIMER);
+    POLL_TIMER = 0;
+  } else if(!LOADING && !POLL_TIMER){
+    load();
+  }
+});
 load();
-setInterval(load, 5000);
 </script>
 </body>
 </html>
