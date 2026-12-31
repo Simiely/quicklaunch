@@ -309,24 +309,45 @@ fn build_data_json() -> Result<Value, String> {
     }))
 }
 
-/// `/api/data` 响应的缓存指纹：只 stat 状态文件与图标目录，不解析状态。
+/// `/api/data` 响应的缓存指纹：只 stat 配置、网址、本机状态文件与图标目录，不解析状态。
 /// 状态写入采用原子替换，mtime/长度必变；新图标文件会改变 icons 目录 mtime。
 /// 同名图标文件被覆盖只影响 `/icon` 响应内容，不影响 `/api/data` 中的文件名。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DataFingerprint {
+    settings_modified: Option<SystemTime>,
+    settings_len: u64,
+    urls_modified: Option<SystemTime>,
+    urls_len: u64,
     state_modified: Option<SystemTime>,
     state_len: u64,
     icons_modified: Option<SystemTime>,
 }
 
+fn file_fingerprint(path: &std::path::Path) -> (Option<SystemTime>, u64) {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.modified().ok(), meta.len()),
+        Err(_) => (None, 0),
+    }
+}
+
 fn data_fingerprint(dir: &std::path::Path) -> DataFingerprint {
-    let state = std::fs::metadata(dir.join(crate::repository::STATE_FILE)).ok();
+    let config_dir = dir.join("config");
+    let (settings_modified, settings_len) =
+        file_fingerprint(&config_dir.join(crate::repository::SETTINGS_FILE));
+    let (urls_modified, urls_len) =
+        file_fingerprint(&config_dir.join(crate::repository::URLS_FILE));
+    let (state_modified, state_len) =
+        file_fingerprint(&dir.join(crate::repository::STATE_FILE));
     let icons_modified = std::fs::metadata(dir.join("icons"))
         .ok()
         .and_then(|m| m.modified().ok());
     DataFingerprint {
-        state_modified: state.as_ref().and_then(|m| m.modified().ok()),
-        state_len: state.map(|m| m.len()).unwrap_or(0),
+        settings_modified,
+        settings_len,
+        urls_modified,
+        urls_len,
+        state_modified,
+        state_len,
         icons_modified,
     }
 }
@@ -829,8 +850,12 @@ mod tests {
     #[test]
     fn data_cache_reuses_body_until_fingerprint_changes() {
         let fp_a = DataFingerprint {
-            state_modified: Some(SystemTime::UNIX_EPOCH),
-            state_len: 10,
+            settings_modified: Some(SystemTime::UNIX_EPOCH),
+            settings_len: 10,
+            urls_modified: None,
+            urls_len: 0,
+            state_modified: None,
+            state_len: 0,
             icons_modified: None,
         };
         let fp_b = DataFingerprint {
@@ -870,10 +895,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fp_missing = data_fingerprint(&dir);
-        std::fs::write(dir.join("state.json"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join("settings.json"), b"{}").unwrap();
+        let fp_settings = data_fingerprint(&dir);
+        assert_ne!(fp_missing, fp_settings);
+        std::fs::write(dir.join("config").join("urls.json"), b"{\"schema\":1}").unwrap();
+        let fp_urls = data_fingerprint(&dir);
+        assert_ne!(fp_settings, fp_urls);
+        std::fs::write(dir.join("local-state.json"), b"{}").unwrap();
         let fp_state = data_fingerprint(&dir);
-        assert_ne!(fp_missing, fp_state);
-        std::fs::write(dir.join("state.json"), b"{\"schema\":2}").unwrap();
+        assert_ne!(fp_urls, fp_state);
+        std::fs::write(dir.join("local-state.json"), b"{\"schema\":4}").unwrap();
         let fp_longer = data_fingerprint(&dir);
         assert_ne!(fp_state, fp_longer);
         std::fs::create_dir_all(dir.join("icons")).unwrap();

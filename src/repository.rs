@@ -1,14 +1,17 @@
-//! 统一状态仓库：所有可变状态收口到 exe 同目录的 `state.json`。
+//! 统一状态仓库：配置按功能拆分到本地配置目录，运行数据留在应用数据根目录。
 //!
 //! 目标：
-//! - 单文件事务：配置、网址、Catalog 一次原子替换，避免多文件写一半；
+//! - 同步目录唯一：`%LOCALAPPDATA%\quicklaunch\config\` 下放可同步配置：
+//!   `settings.json`（应用设置）与 `urls.json`（网址书签及注解）；
+//! - 本机数据分离：`local-state.json` 只保存扫描到的快捷方式等本机条目，不参与同步；
 //! - 跨进程锁：GUI / MCP / 外部工具不会拿旧副本互相覆盖；
 //! - 严格解析：损坏文件保留原样并报错，绝不空数据覆盖；
-//! - 自动迁移：首次启动从旧的 `config.toml` / `urls.json` / `catalog.json` 导入；
+//! - 自动迁移：首次启动从旧版 exe 同目录的 `state.json` 或更早的
+//!   `config.toml` / `urls.json` / `catalog.json` 导入，旧文件保留不动；
 //! - 唯一变更通知：写入成功后统一更新 `reload.signal`。
 
-use crate::config::{data_dir, Config, MAX_RESULTS_LIMIT};
-use crate::core::{Catalog, EntryKind, Fact, Item, ItemId};
+use crate::config::{data_dir, install_dir, Config, MAX_RESULTS_LIMIT};
+use crate::core::{Annotation, Catalog, EntryKind, Fact, Item, ItemId};
 use crate::provider::UrlEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -18,11 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 当前状态文件格式版本。
-/// v2：网址只存于 catalog（`urls` 是派生运行态视图，不再写入磁盘），默认注解字段不序列化。
-/// v3：结构与 v2 相同，`state.json` 改为紧凑 JSON（无缩进空白），降低读写与磁盘占用。
-pub const STATE_SCHEMA: u32 = 3;
-pub const STATE_FILE: &str = "state.json";
+/// 配置文件格式版本（settings.json / urls.json）。
+pub const CONFIG_FILE_SCHEMA: u32 = 1;
+/// 本机运行态文件格式版本（local-state.json）。
+/// v4：拆分存储；`local-state.json` 只保留非网址的本机目录条目与 revision。
+pub const STATE_SCHEMA: u32 = 4;
+pub const STATE_FILE: &str = "local-state.json";
+pub const SETTINGS_FILE: &str = "settings.json";
+pub const URLS_FILE: &str = "urls.json";
 const LOCK_TIMEOUT_MS: u32 = 5_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +95,135 @@ impl StoredState {
 
 fn default_schema() -> u32 {
     STATE_SCHEMA
+}
+
+fn default_config_file_schema() -> u32 {
+    CONFIG_FILE_SCHEMA
+}
+
+/// `config/settings.json`：只保存应用设置，不含 revision/时间戳等易变字段。
+#[derive(Debug, Serialize, Deserialize)]
+struct SettingsFile {
+    #[serde(default = "default_config_file_schema")]
+    schema: u32,
+    config: Config,
+}
+
+#[derive(Serialize)]
+struct SettingsFileOut<'a> {
+    schema: u32,
+    config: &'a Config,
+}
+
+/// `config/urls.json` 中的单条网址数据：名称/地址 + 标签/备注 + 分组/置顶/隐藏/排序。
+/// 名称、标签、备注是检索数据，其余为条目注解；全部放在同一个网址文件里便于同步。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UrlRecord {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pinned: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hidden: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sort_order: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UrlsFile {
+    #[serde(default = "default_config_file_schema")]
+    schema: u32,
+    #[serde(default)]
+    urls: Vec<UrlRecord>,
+}
+
+/// `local-state.json`：只保存本机扫描目录与 revision；不进入同步配置目录。
+#[derive(Debug, Serialize, Deserialize)]
+struct LocalStateFile {
+    #[serde(default = "default_schema")]
+    schema: u32,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    catalog: Catalog,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero(v: &i32) -> bool {
+    *v == 0
+}
+
+fn url_records_from_state(state: &AppState) -> Vec<UrlRecord> {
+    state
+        .catalog
+        .items
+        .iter()
+        .filter(|it| it.fact.source == "url" && it.fact.kind == EntryKind::Url)
+        .map(|it| UrlRecord {
+            name: it.fact.name.clone(),
+            url: it.fact.target.clone(),
+            tags: it.annotation.tags.clone(),
+            note: it.annotation.note.clone(),
+            group: it.annotation.group.clone(),
+            pinned: it.annotation.pinned,
+            hidden: it.annotation.hidden,
+            sort_order: it.annotation.sort_order,
+        })
+        .collect()
+}
+
+fn inject_url_records(catalog: &mut Catalog, records: Vec<UrlRecord>) {
+    catalog.items.retain(|it| it.fact.source != "url");
+    let mut seen: HashMap<ItemId, usize> = HashMap::new();
+    for rec in records {
+        let url = rec.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let id = ItemId::new("url", url);
+        let name = if rec.name.trim().is_empty() {
+            url.to_string()
+        } else {
+            rec.name
+        };
+        let fact = Fact {
+            id: id.clone(),
+            kind: EntryKind::Url,
+            name,
+            target: url.to_string(),
+            source: "url".to_string(),
+            keywords: Vec::new(),
+        };
+        let annotation = Annotation {
+            tags: rec.tags,
+            note: rec.note,
+            group: rec.group,
+            pinned: rec.pinned,
+            hidden: rec.hidden,
+            sort_order: rec.sort_order,
+            ..Default::default()
+        };
+        if let Some(&idx) = seen.get(&id) {
+            if let Some(item) = catalog.items.get_mut(idx) {
+                item.fact = fact;
+                item.annotation = annotation;
+            }
+        } else {
+            seen.insert(id, catalog.items.len());
+            catalog.items.push(Item { fact, annotation });
+        }
+    }
 }
 
 impl AppState {
@@ -253,38 +388,79 @@ impl AppState {
 
 #[derive(Clone)]
 pub struct Repository {
-    dir: PathBuf,
+    root: PathBuf,
+    legacy_dir: PathBuf,
 }
 
 impl Repository {
+    /// 测试/兼容入口：以 `dir` 同时作为新数据根目录与旧版文件来源。
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        let dir = dir.into();
+        Self {
+            root: dir.clone(),
+            legacy_dir: dir,
+        }
+    }
+
+    /// 新布局：`root` 为 `%LOCALAPPDATA%\quicklaunch`，旧版文件从 `legacy_dir`（exe 目录）迁移。
+    pub fn with_legacy_dir(root: impl Into<PathBuf>, legacy_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            legacy_dir: legacy_dir.into(),
+        }
     }
 
     pub fn from_data_dir() -> Self {
-        Self::new(data_dir())
+        Self::with_legacy_dir(data_dir(), install_dir())
     }
 
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.root
+    }
+
+    pub fn config_dir(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.config_dir().join(SETTINGS_FILE)
+    }
+
+    pub fn urls_path(&self) -> PathBuf {
+        self.config_dir().join(URLS_FILE)
     }
 
     pub fn state_path(&self) -> PathBuf {
-        self.dir.join(STATE_FILE)
+        self.root.join(STATE_FILE)
     }
 
-    /// 读取当前状态。state.json 不存在时在锁内从旧文件迁移；旧文件损坏会报错而不是覆盖。
+    fn ensure_runtime_dirs(&self) -> Result<(), String> {
+        std::fs::create_dir_all(self.config_dir())
+            .map_err(|e| format!("创建配置目录失败（{}）：{e}", self.config_dir().display()))?;
+        let secrets = self.root.join("secrets");
+        std::fs::create_dir_all(&secrets)
+            .map_err(|e| format!("创建凭据目录失败（{}）：{e}", secrets.display()))?;
+        Ok(())
+    }
+
+    fn has_new_layout(&self) -> bool {
+        self.settings_path().is_file()
+            || self.urls_path().is_file()
+            || self.state_path().is_file()
+    }
+
+    /// 读取当前状态。新布局不存在时在锁内从旧版文件迁移；损坏文件严格报错且保留原样。
     pub fn load(&self) -> Result<AppState, String> {
-        let path = self.state_path();
-        if path.is_file() {
-            return read_state_strict(&path);
+        self.ensure_runtime_dirs()?;
+        if self.has_new_layout() {
+            return self.read_new_state();
         }
-        let _lock = RepoLock::acquire(&self.dir)?;
-        if path.is_file() {
-            return read_state_strict(&path);
+        let _lock = RepoLock::acquire(&self.root)?;
+        if self.has_new_layout() {
+            return self.read_new_state();
         }
         let state = self.import_legacy_or_default()?;
-        write_state_atomic(&self.dir, &path, &state)?;
+        self.write_all_files_atomic(&state)?;
         Ok(state)
     }
 
@@ -305,43 +481,156 @@ impl Repository {
         &self,
         f: impl FnOnce(&mut AppState) -> Result<(T, bool), String>,
     ) -> Result<(T, AppState), String> {
-        let _lock = RepoLock::acquire(&self.dir)?;
-        let path = self.state_path();
-        let mut state = if path.is_file() {
-            read_state_strict(&path)?
+        self.ensure_runtime_dirs()?;
+        let _lock = RepoLock::acquire(&self.root)?;
+        let mut state = if self.has_new_layout() {
+            self.read_new_state()?
         } else {
-            self.import_legacy_or_default()?
+            let state = self.import_legacy_or_default()?;
+            self.write_all_files_atomic(&state)?;
+            state
         };
         state.normalize();
         let (out, changed) = f(&mut state)?;
         state.normalize();
-        // 旧格式（v1 含顶层 urls）即使内容没有变化，也借下一次事务写回 v2 精简格式。
+        // 旧状态格式即使内容没有变化，也借下一次事务写回当前格式。
         let format_changed = state.schema < STATE_SCHEMA;
         if changed || format_changed {
             state.schema = STATE_SCHEMA;
             state.revision = state.revision.wrapping_add(1);
-            write_state_atomic(&self.dir, &path, &state)?;
-            signal_reload_in(&self.dir);
+            write_local_state_atomic(&self.root, &self.state_path(), &state)?;
+            self.sync_config_files_if_changed(&state)?;
+            signal_reload_in(&self.root);
         }
         Ok((out, state))
     }
 
     /// 无修改保存（仅用于导入/显式修复场景）；仍会递增 revision 并通知重载。
     pub fn save(&self, state: &mut AppState) -> Result<(), String> {
-        let _lock = RepoLock::acquire(&self.dir)?;
+        self.ensure_runtime_dirs()?;
+        let _lock = RepoLock::acquire(&self.root)?;
         state.reconcile_urls();
         state.normalize();
         state.schema = STATE_SCHEMA;
         state.revision = state.revision.wrapping_add(1);
-        write_state_atomic(&self.dir, &self.state_path(), state)?;
-        signal_reload_in(&self.dir);
+        write_local_state_atomic(&self.root, &self.state_path(), state)?;
+        self.sync_config_files_if_changed(state)?;
+        signal_reload_in(&self.root);
+        Ok(())
+    }
+
+    fn read_new_state(&self) -> Result<AppState, String> {
+        let config = self.read_settings_file()?;
+        let records = self.read_urls_file()?;
+        let (local_schema, revision, mut catalog) = self.read_local_state_file()?;
+        inject_url_records(&mut catalog, records);
+        let mut state = AppState {
+            schema: local_schema,
+            revision,
+            config,
+            urls: Vec::new(),
+            catalog,
+        };
+        state.hydrate_urls_from_catalog();
+        state.normalize();
+        Ok(state)
+    }
+
+    fn read_settings_file(&self) -> Result<Config, String> {
+        let path = self.settings_path();
+        if !path.is_file() {
+            return Ok(Config::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读取配置文件失败（{}）：{e}", path.display()))?;
+        let file: SettingsFile = serde_json::from_str(&text)
+            .map_err(|e| format!("解析配置文件失败（{}）：{e}", path.display()))?;
+        if file.schema > CONFIG_FILE_SCHEMA {
+            return Err(format!(
+                "配置文件 schema {} 高于当前支持版本 {}（{}）",
+                file.schema,
+                CONFIG_FILE_SCHEMA,
+                path.display()
+            ));
+        }
+        Ok(file.config)
+    }
+
+    fn read_urls_file(&self) -> Result<Vec<UrlRecord>, String> {
+        let path = self.urls_path();
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读取网址文件失败（{}）：{e}", path.display()))?;
+        if text.trim_start().starts_with('[') {
+            // 兼容旧格式：顶层直接是网址数组。
+            return serde_json::from_str::<Vec<UrlRecord>>(&text)
+                .map_err(|e| format!("解析网址文件失败（{}）：{e}", path.display()));
+        }
+        let file: UrlsFile = serde_json::from_str(&text)
+            .map_err(|e| format!("解析网址文件失败（{}）：{e}", path.display()))?;
+        if file.schema > CONFIG_FILE_SCHEMA {
+            return Err(format!(
+                "网址文件 schema {} 高于当前支持版本 {}（{}）",
+                file.schema,
+                CONFIG_FILE_SCHEMA,
+                path.display()
+            ));
+        }
+        Ok(file.urls)
+    }
+
+    fn read_local_state_file(&self) -> Result<(u32, u64, Catalog), String> {
+        let path = self.state_path();
+        if !path.is_file() {
+            return Ok((STATE_SCHEMA, 0, Catalog::default()));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读取本机状态文件失败（{}）：{e}", path.display()))?;
+        let file: LocalStateFile = serde_json::from_str(&text)
+            .map_err(|e| format!("解析本机状态文件失败（{}）：{e}", path.display()))?;
+        if file.schema > STATE_SCHEMA {
+            return Err(format!(
+                "本机状态文件 schema {} 高于当前支持版本 {}（{}）",
+                file.schema,
+                STATE_SCHEMA,
+                path.display()
+            ));
+        }
+        Ok((file.schema, file.revision, file.catalog))
+    }
+
+    fn sync_config_files_if_changed(&self, state: &AppState) -> Result<(), String> {
+        let settings_bytes = serialize_settings(&state.config)?;
+        write_if_changed(&self.settings_path(), &settings_bytes, "配置文件")?;
+        let urls_bytes = serialize_urls(state)?;
+        write_if_changed(&self.urls_path(), &urls_bytes, "网址文件")?;
+        Ok(())
+    }
+
+    fn write_all_files_atomic(&self, state: &AppState) -> Result<(), String> {
+        self.ensure_runtime_dirs()?;
+        let settings_bytes = serialize_settings(&state.config)?;
+        write_if_changed(&self.settings_path(), &settings_bytes, "配置文件")?;
+        let urls_bytes = serialize_urls(state)?;
+        write_if_changed(&self.urls_path(), &urls_bytes, "网址文件")?;
+        write_local_state_atomic(&self.root, &self.state_path(), state)?;
         Ok(())
     }
 
     fn import_legacy_or_default(&self) -> Result<AppState, String> {
-        let cfg_path = self.dir.join("config.toml");
-        let urls_path = self.dir.join("urls.json");
-        let catalog_path = self.dir.join("catalog.json");
+        // 上一版统一状态：旧 state.json（完整 AppState），新文件名不同，迁移后保留原文件。
+        let old_state_path = self.legacy_dir.join("state.json");
+        if old_state_path.is_file() {
+            let mut state = read_state_strict(&old_state_path)?;
+            state.schema = STATE_SCHEMA;
+            return Ok(state);
+        }
+
+        let cfg_path = self.legacy_dir.join("config.toml");
+        let urls_path = self.legacy_dir.join("urls.json");
+        let catalog_path = self.legacy_dir.join("catalog.json");
         let has_legacy = cfg_path.is_file() || urls_path.is_file() || catalog_path.is_file();
         if !has_legacy {
             return Ok(AppState::new(Config::default()));
@@ -358,7 +647,7 @@ impl Repository {
             .clamp(1, MAX_RESULTS_LIMIT);
 
         let actual_urls_path = {
-            let configured = self.dir.join(&cfg.scan.url_file);
+            let configured = self.legacy_dir.join(&cfg.scan.url_file);
             if configured.is_file() || cfg.scan.url_file == "urls.json" {
                 configured
             } else {
@@ -424,6 +713,44 @@ impl Repository {
     }
 }
 
+fn serialize_settings(config: &Config) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec_pretty(&SettingsFileOut {
+        schema: CONFIG_FILE_SCHEMA,
+        config,
+    })
+    .map_err(|e| format!("序列化配置失败: {e}"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn serialize_urls(state: &AppState) -> Result<Vec<u8>, String> {
+    let file = UrlsFile {
+        schema: CONFIG_FILE_SCHEMA,
+        urls: url_records_from_state(state),
+    };
+    let mut bytes =
+        serde_json::to_vec_pretty(&file).map_err(|e| format!("序列化网址失败: {e}"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn serialize_local_state(state: &AppState) -> Result<Vec<u8>, String> {
+    let mut catalog = Catalog::default();
+    catalog.items = state
+        .catalog
+        .items
+        .iter()
+        .filter(|it| it.fact.source != "url")
+        .cloned()
+        .collect();
+    serde_json::to_vec(&LocalStateFile {
+        schema: STATE_SCHEMA,
+        revision: state.revision,
+        catalog,
+    })
+    .map_err(|e| format!("序列化本机状态失败: {e}"))
+}
+
 fn read_state_strict(path: &Path) -> Result<AppState, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("读取状态文件失败（{}）：{e}", path.display()))?;
@@ -441,7 +768,12 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), n))
 }
 
-fn write_state_atomic(dir: &Path, path: &Path, state: &AppState) -> Result<(), String> {
+fn write_bytes_atomic(
+    dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     let tmp = tmp_path_for(path);
     let result = (|| -> Result<(), String> {
@@ -449,17 +781,20 @@ fn write_state_atomic(dir: &Path, path: &Path, state: &AppState) -> Result<(), S
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .map_err(|e| format!("创建临时状态文件失败（{}）：{e}", tmp.display()))?;
+            .map_err(|e| format!("创建临时{label}失败（{}）：{e}", tmp.display()))?;
         {
             let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, state)
-                .map_err(|e| format!("序列化状态失败: {e}"))?;
-            writer.flush().map_err(|e| format!("写入临时状态文件失败: {e}"))?;
+            writer
+                .write_all(bytes)
+                .map_err(|e| format!("写入临时{label}失败: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("写入临时{label}失败: {e}"))?;
             let file = writer
                 .into_inner()
-                .map_err(|e| format!("刷新临时状态文件失败: {e}"))?;
+                .map_err(|e| format!("刷新临时{label}失败: {e}"))?;
             file.sync_all()
-                .map_err(|e| format!("同步临时状态文件失败: {e}"))?;
+                .map_err(|e| format!("同步临时{label}失败: {e}"))?;
         }
         replace_file(&tmp, path)?;
         Ok(())
@@ -468,6 +803,19 @@ fn write_state_atomic(dir: &Path, path: &Path, state: &AppState) -> Result<(), S
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    if std::fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    write_bytes_atomic(dir, path, bytes, label)
+}
+
+fn write_local_state_atomic(dir: &Path, path: &Path, state: &AppState) -> Result<(), String> {
+    let bytes = serialize_local_state(state)?;
+    write_bytes_atomic(dir, path, &bytes, "状态文件")
 }
 
 #[cfg(windows)]
@@ -630,6 +978,11 @@ mod tests {
         let mut state = repo.load().unwrap();
         assert_eq!(state.revision, 0);
         assert!(repo.state_path().is_file());
+        assert!(repo.settings_path().is_file());
+        assert!(repo.urls_path().is_file());
+        assert_eq!(repo.settings_path().parent(), Some(repo.config_dir().as_path()));
+        assert_eq!(repo.urls_path().parent(), Some(repo.config_dir().as_path()));
+        assert!(dir.join("secrets").is_dir());
 
         repo.update(|s| {
             s.config.search.max_results = 77;
@@ -683,10 +1036,15 @@ mod tests {
         assert_eq!(item.fact.name, "MCP 改名");
         assert_eq!(item.annotation.tags, vec!["mcp".to_string()]);
 
-        // 损坏 state.json：严格报错并保留原文件内容。
-        std::fs::write(repo.state_path(), "{broken").unwrap();
+        // 损坏配置 / 网址文件：严格报错并保留原文件内容。
+        let settings_text = std::fs::read_to_string(repo.settings_path()).unwrap();
+        std::fs::write(repo.settings_path(), "{broken").unwrap();
         assert!(repo.load().is_err());
-        assert_eq!(std::fs::read_to_string(repo.state_path()).unwrap(), "{broken");
+        assert_eq!(std::fs::read_to_string(repo.settings_path()).unwrap(), "{broken");
+        std::fs::write(repo.settings_path(), &settings_text).unwrap();
+        std::fs::write(repo.urls_path(), "{broken").unwrap();
+        assert!(repo.load().is_err());
+        assert_eq!(std::fs::read_to_string(repo.urls_path()).unwrap(), "{broken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -695,14 +1053,15 @@ mod tests {
         let dir = temp_dir("rollback");
         let repo = Repository::new(&dir);
         repo.load().unwrap();
-        let before = std::fs::read_to_string(repo.state_path()).unwrap();
+        let before_settings = std::fs::read_to_string(repo.settings_path()).unwrap();
+        let before_local = std::fs::read_to_string(repo.state_path()).unwrap();
         let err = repo.update(|s| -> Result<(), String> {
             s.config.search.max_results = 99;
             Err("cancel".into())
         });
         assert!(err.is_err());
-        let after = std::fs::read_to_string(repo.state_path()).unwrap();
-        assert_eq!(before, after);
+        assert_eq!(std::fs::read_to_string(repo.settings_path()).unwrap(), before_settings);
+        assert_eq!(std::fs::read_to_string(repo.state_path()).unwrap(), before_local);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -794,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_state_omits_derived_urls_and_default_fields() {
+    fn settings_and_urls_are_split_into_sync_config_dir() {
         let dir = temp_dir("compact");
         let repo = Repository::new(&dir);
         let mut state = repo.load().unwrap();
@@ -827,27 +1186,50 @@ mod tests {
         }));
         repo.save(&mut state).unwrap();
 
-        let text = std::fs::read_to_string(repo.state_path()).unwrap();
+        // 可同步文件统一位于 config/：settings.json 与 urls.json 同目录。
+        assert_eq!(repo.settings_path().parent(), Some(repo.config_dir().as_path()));
+        assert_eq!(repo.urls_path().parent(), Some(repo.config_dir().as_path()));
+
+        // 本机状态只保留非网址条目与 revision，紧凑 JSON；不包含配置和网址。
+        let local_text = std::fs::read_to_string(repo.state_path()).unwrap();
         assert!(
-            text.starts_with("{\"schema\":3"),
-            "state.json 应为紧凑 JSON，避免缩进空白放大读写开销"
+            local_text.starts_with("{\"schema\":4"),
+            "local-state.json 应为紧凑 JSON，避免缩进空白放大读写开销"
         );
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["schema"], 3);
-        assert!(value.get("urls").is_none(), "v2 不应再写顶层 urls");
-        let items = value["catalog"]["items"].as_array().unwrap();
-        let url_item = items.iter().find(|i| i["fact"]["source"] == "url").unwrap();
-        assert!(url_item["annotation"].get("display_name").is_none());
-        assert!(url_item["annotation"].get("hidden").is_none());
-        assert_eq!(url_item["annotation"]["group"], "工具");
-        assert_eq!(url_item["annotation"]["pinned"], true);
-        assert_eq!(url_item["annotation"]["sort_order"], 5);
-        let shortcut = items.iter().find(|i| i["fact"]["source"] == "shortcut").unwrap();
-        assert!(shortcut["annotation"].as_object().unwrap().is_empty());
-        assert!(shortcut["fact"].get("keywords").is_none());
+        let local: serde_json::Value = serde_json::from_str(&local_text).unwrap();
+        assert_eq!(local["schema"], 4);
+        assert!(local.get("config").is_none());
+        assert!(local.get("urls").is_none());
+        let local_items = local["catalog"]["items"].as_array().unwrap();
+        assert_eq!(local_items.len(), 1);
+        assert_eq!(local_items[0]["fact"]["source"], "shortcut");
+        assert!(local_items[0]["fact"].get("keywords").is_none());
+        assert!(local_items[0]["annotation"].as_object().unwrap().is_empty());
+
+        // 网址文件自带 schema 与完整网址/注记，不含 revision/时间戳等易变字段。
+        let urls: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(repo.urls_path()).unwrap()).unwrap();
+        assert_eq!(urls["schema"], 1);
+        assert!(urls.get("revision").is_none());
+        let url = &urls["urls"][0];
+        assert_eq!(url["name"], "A");
+        assert_eq!(url["url"], "https://a.example");
+        assert_eq!(url["tags"][0], "web");
+        assert_eq!(url["note"], "备注A");
+        assert_eq!(url["group"], "工具");
+        assert_eq!(url["pinned"], true);
+        assert_eq!(url["sort_order"], 5);
+        assert!(url.get("hidden").is_none());
+
+        // 设置文件与 schema 正确，不含 revision。
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(repo.settings_path()).unwrap()).unwrap();
+        assert_eq!(settings["schema"], 1);
+        assert!(settings.get("revision").is_none());
+        assert!(settings["config"]["search"].is_object());
 
         let loaded = repo.load().unwrap();
-        assert_eq!(loaded.schema, 3);
+        assert_eq!(loaded.schema, 4);
         assert_eq!(loaded.urls.len(), 1);
         assert_eq!(loaded.urls[0].name, "A");
         assert_eq!(loaded.urls[0].tags, vec!["web".to_string()]);
@@ -859,21 +1241,22 @@ mod tests {
     }
 
     #[test]
-    fn v1_state_migrates_to_v2_and_preserves_order_and_annotations() {
-        let dir = temp_dir("v1migrate");
-        let repo = Repository::new(&dir);
-        let mut state = repo.load().unwrap();
+    fn legacy_state_json_migrates_to_split_files_without_touching_legacy() {
+        let root = temp_dir("split_new");
+        let legacy = temp_dir("split_old");
+        let mut old_state = AppState::new(Config::default());
+        old_state.revision = 7;
         for (name, url) in [("A", "https://a.example"), ("B", "https://b.example")] {
-            state.urls.push(UrlEntry {
+            old_state.urls.push(UrlEntry {
                 name: name.into(),
                 url: url.into(),
                 tags: vec!["web".into()],
                 note: None,
             });
         }
-        assert!(state.reconcile_urls());
+        assert!(old_state.reconcile_urls());
         let id_a = ItemId::new("url", "https://a.example");
-        state.catalog.set_annotation(
+        old_state.catalog.set_annotation(
             &id_a,
             Annotation {
                 tags: vec!["web".into()],
@@ -883,20 +1266,30 @@ mod tests {
                 ..Default::default()
             },
         );
-        repo.save(&mut state).unwrap();
+        old_state.catalog.upsert_fact(Fact {
+            id: ItemId::new("shortcut", "k"),
+            kind: EntryKind::Program,
+            name: "K".into(),
+            target: "C:\\K.exe".into(),
+            source: "shortcut".into(),
+            keywords: vec![],
+        });
 
-        // 模拟 v1 文件：schema=1，含顶层 urls，且用户在设置页改了名称/标签。
-        let mut value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(repo.state_path()).unwrap()).unwrap();
+        // 模拟旧版 v1 state.json：schema=1，顶层 urls 覆盖 URL 名称/标签/备注。
+        let mut value = serde_json::to_value(&old_state).unwrap();
         value["schema"] = serde_json::json!(1);
         value["urls"] = serde_json::json!([
             {"name": "B 改名", "url": "https://b.example", "tags": ["b"], "note": null},
             {"name": "A 改名", "url": "https://a.example", "tags": ["a"], "note": "nA"}
         ]);
-        std::fs::write(repo.state_path(), serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let legacy_path = legacy.join("state.json");
+        let legacy_bytes = serde_json::to_string_pretty(&value).unwrap();
+        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
 
+        let repo = Repository::with_legacy_dir(&root, &legacy);
         let loaded = repo.load().unwrap();
-        assert_eq!(loaded.schema, 1);
+        assert_eq!(loaded.schema, STATE_SCHEMA);
+        assert_eq!(loaded.revision, 7);
         assert_eq!(loaded.urls[0].name, "B 改名");
         assert_eq!(loaded.urls[1].name, "A 改名");
         let ann = loaded.catalog.annotation(&id_a).unwrap();
@@ -906,19 +1299,17 @@ mod tests {
         assert_eq!(ann.tags, vec!["a".to_string()]);
         assert_eq!(ann.note.as_deref(), Some("nA"));
 
-        // 启动对账即使无数据变化，也应把旧格式一次性写回 v2。
-        let (_, migrated) = repo
-            .update_ex(|s| {
-                let mut changed = s.reconcile_shortcuts(Vec::new());
-                changed |= s.reconcile_urls();
-                Ok(((), changed))
-            })
-            .unwrap();
-        assert_eq!(migrated.schema, 3);
-        let raw: serde_json::Value =
+        // 新布局已生成：配置与网址同目录，本机目录只留非网址条目；旧文件保持原样。
+        assert!(repo.settings_path().is_file());
+        assert!(repo.urls_path().is_file());
+        assert!(repo.state_path().is_file());
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+        let local: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(repo.state_path()).unwrap()).unwrap();
-        assert_eq!(raw["schema"], 3);
-        assert!(raw.get("urls").is_none());
+        let items = local["catalog"]["items"].as_array().unwrap();
+        assert!(items.iter().all(|i| i["fact"]["source"] != "url"));
+        assert!(items.iter().any(|i| i["fact"]["source"] == "shortcut"));
+
         let again = repo.load().unwrap();
         let url_ids: Vec<&str> = again
             .catalog
@@ -935,13 +1326,44 @@ mod tests {
 
         // 再次无变化启动：不应再写盘。
         let rev = again.revision;
-        repo.update_ex(|s| {
-            let mut changed = s.reconcile_shortcuts(Vec::new());
-            changed |= s.reconcile_urls();
-            Ok(((), changed))
+        repo.update_ex(|s| Ok(((), s.reconcile_urls())))
+            .unwrap();
+        assert_eq!(repo.load().unwrap().revision, rev);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn config_and_urls_edits_only_touch_their_own_file() {
+        let dir = temp_dir("independent");
+        let repo = Repository::new(&dir);
+        repo.load().unwrap();
+        let urls_before = std::fs::read(repo.urls_path()).unwrap();
+
+        repo.update(|s| {
+            s.config.search.max_results = 42;
+            Ok(())
         })
         .unwrap();
-        assert_eq!(repo.load().unwrap().revision, rev);
+        assert_eq!(std::fs::read(repo.urls_path()).unwrap(), urls_before);
+        let settings_after = std::fs::read(repo.settings_path()).unwrap();
+
+        repo.update(|s| {
+            s.urls.push(UrlEntry {
+                name: "Example".into(),
+                url: "https://example.com".into(),
+                tags: vec!["web".into()],
+                note: None,
+            });
+            s.reconcile_urls();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(repo.settings_path()).unwrap(), settings_after);
+        assert_ne!(std::fs::read(repo.urls_path()).unwrap(), urls_before);
+        let loaded = repo.load().unwrap();
+        assert_eq!(loaded.urls.len(), 1);
+        assert_eq!(loaded.config.search.max_results, 42);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

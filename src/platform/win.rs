@@ -10328,7 +10328,7 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
         hdc,
         FONT_TITLE,
         COLOR_TEXT2,
-        "便携保存",
+        "配置同步",
         &mut note_t,
         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
     );
@@ -10337,7 +10337,7 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
         hdc,
         FONT_HINT,
         COLOR_TEXT3,
-        "配置、网址与条目注解保存在\nstate.json。",
+        "配置与网址保存在\n本地配置目录 config\\。",
         &mut note,
         DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
     );
@@ -10677,7 +10677,7 @@ unsafe fn st_draw_page_urls(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
         hdc,
         FONT_HINT,
         COLOR_TEXT3,
-        "书签与条目注解统一保存在 state.json；名称、标签、备注都会参与「应用与网址」检索排序。",
+        "书签与配置统一保存在本地配置目录；名称、标签、备注都会参与「应用与网址」检索排序。",
         &mut fr,
         DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
     );
@@ -10726,13 +10726,13 @@ unsafe fn st_draw_page_agent(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
     st_btn(hdc, dpi, st_web_btn_rect(dpi, 1), "生成并打开", 0);
     st_draw_hline(hdc, dpi, 238.0, swl - 42.0, 280.0);
 
-    st_row_text(hdc, dpi, 240.0, 294.0, 255.0, "数据目录", "查看 state.json、图标缓存与预览文件");
+    st_row_text(hdc, dpi, 240.0, 294.0, 255.0, "数据目录", "查看配置目录、图标缓存与预览文件");
     let mut dr = st_logical_rect(520.0, 298.0, 246.0, 32.0, dpi);
     st_text(
         hdc,
         FONT_HINT,
         COLOR_TEXT3,
-        "./state.json",
+        "LocalAppData\\quicklaunch",
         &mut dr,
         DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
@@ -10923,7 +10923,7 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
         hdc,
         FONT_HINT,
         COLOR_TEXT3,
-        "Windows x64 · 便携单文件 · 启动时不联网",
+        "Windows x64 · 单文件程序 · 启动时不联网",
         &mut sub,
         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
     );
@@ -11010,7 +11010,7 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
                 (
                     format!("正在下载 v{}", info.version),
                     COLOR_TEXT,
-                    "下载完成后会校验大小与 SHA-256，再解压暂存；不会改动 state.json 与 icons/。"
+                    "下载完成后会校验大小与 SHA-256，再解压暂存；不会改动配置与图标缓存。"
                         .to_string(),
                     format!(
                         "{} / {} · {}%",
@@ -11117,7 +11117,7 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
         hdc,
         FONT_HINT,
         COLOR_TEXT3,
-        "启动时不联网，仅手动检查更新。安装包会校验大小与 SHA-256，只替换 quicklaunch.exe，\n不改动 state.json、icons/ 与配置；新版本启动握手失败会自动回滚旧版本。",
+        "启动时不联网，仅手动检查更新。安装包会校验大小与 SHA-256，只替换 quicklaunch.exe，\n不改动配置、网址与图标缓存；新版本启动握手失败会自动回滚旧版本。",
         &mut info,
         DT_WORDBREAK | DT_EDITCONTROL | DT_LEFT | DT_NOPREFIX,
     );
@@ -11315,7 +11315,7 @@ unsafe fn settings_start_download_update(hwnd: HWND, st: &mut SettingsState, inf
     };
     InvalidateRect(hwnd, ptr::null(), 0);
     let hwnd_val = hwnd as isize;
-    let app_dir = ql_data_dir();
+    let app_dir = crate::config::install_dir();
     std::thread::spawn(move || {
         let info_for_event = info.clone();
         let res = updater::download_and_stage(&info, &app_dir, &cancel, &mut |done, total| {
@@ -13468,7 +13468,7 @@ unsafe fn paint_footer(hdc: HDC, app: &App, w: i32, h: i32, dpi: u32, l: &MainLa
     });
 }
 
-/// MCP / 设置窗口修改 state.json 后，从统一状态仓库重载并热应用。
+/// MCP / 设置窗口修改配置后，从统一状态仓库重载并热应用。
 /// 解析/读取失败时保留当前内存状态，不拿空数据覆盖界面。
 unsafe fn reload_from_disk(hwnd: HWND, app: &mut App) {
     let Ok(AppState {

@@ -13,8 +13,8 @@
 ```text
 src/
 ├── main.rs            入口：参数路由（mcp）/ 单实例 / Repository 加载与同步 / 平台启动
-├── config.rs          配置结构与默认值（持久化已并入 state.json）
-├── repository.rs      统一状态仓库：state.json 事务、原子替换、.bak、跨进程锁、旧数据导入
+├── config.rs          配置结构与默认值（持久化拆分为 config/settings.json 与 config/urls.json）
+├── repository.rs      统一状态仓库：config 文件与本机 local-state.json 事务、原子替换、.bak、跨进程锁、旧数据导入
 ├── mcp.rs             标准 MCP stdio 服务（查询/写入/配置/网址/预览/导入）
 ├── web.rs             本地管理网页（127.0.0.1:47820–47829，/api/data，5 秒刷新）
 ├── core/              纯逻辑：item / provider / catalog / query / preview
@@ -26,11 +26,11 @@ src/
 
 ### 关键数据流
 
-1. **启动**：`Repository::load` 读取 exe 目录下的 `state.json`；首次启动自动导入旧 `config.toml`/`urls.json`/`catalog.json` 并回填网址注解；扫描快捷方式与网址后用一次事务写入并进入 Win32 消息循环。
+1. **启动**：`Repository::load` 读取 `%LOCALAPPDATA%\quicklaunch\config\settings.json`、`config\urls.json` 与本机 `local-state.json`；首次启动自动从旧版 exe 同目录的 `state.json` 或 `config.toml`/`urls.json`/`catalog.json` 迁移并保留旧文件；启动时在 exe 同目录确保 `config-sync.manifest.json`。扫描快捷方式与网址后进入 Win32 消息循环。
 2. **查询**：输入框文本进入统一查询管道；应用/网址走内存 Catalog，本地文件走 Arke 或 Everything 后端并返回文件候选；排序在完整候选池上去重、筛选、排序后截断到 `max_results`；非相关度排序的元数据 stat 在后台 worker 执行。
 3. **预览**：右侧详情面板显示文件信息、PNG/文本等只读预览；`Ctrl+D` 显隐，中间分界线可拖动。
 4. **外部写入**：MCP 或本地管理网页修改配置/网址/注解后通过 `Repository::update` 事务提交并写 `reload.signal`；运行中实例的 800ms 定时器检测并热重载。
-5. **持久化**：统一写入 `state.json`（命名互斥锁串行、流式写唯一临时文件、`sync_all`、`ReplaceFileW` 原子替换并保留 `.bak`）；便携数据目录固定为 exe 所在目录。
+5. **持久化**：配置与网址按功能拆分到 `config/settings.json`、`config/urls.json`（同目录供配置同步），本机快捷方式等留在 `local-state.json`；写入使用命名互斥锁串行、唯一临时文件、`sync_all`、`ReplaceFileW` 原子替换并保留 `.bak`。配置同步目录固定为 `%LOCALAPPDATA%\quicklaunch\config\`，`secrets\`、`local-state.json`、`icons/`、`usage.json`、`preview.html`、`reload.signal` 均不同步。
 
 ### 边界与约束
 
@@ -39,7 +39,7 @@ src/
 - 本地文件后端默认 `arke`；支持 `auto`（优先 Everything，失败回退 Arke）和 `everything`；Everything 禁止直读 `Everything.db`，主进程只用旧版 `WM_COPYDATA` IPC，不加载 `Everything3_x64.dll`。
 - Arke 命名管道使用重叠 I/O（`FILE_FLAG_OVERLAPPED` + 事件分片等待 + 截止时间 + 代际取消），默认超时 1200ms；Everything 旧版回复有 2000ms watchdog。
 - 低层键盘钩子运行在专用消息线程，回调只做 O(1) 修饰键判断并 `PostMessageW`。
-- 运行数据（`state.json`、`state.json.bak`、`icons/`、`preview.html`、`reload.signal`）不入仓库。
+- 运行数据（`%LOCALAPPDATA%\quicklaunch\` 下的 `config\`、`local-state.json`、`icons/`、`usage.json`、`preview.html`、`reload.signal`）不入仓库。
 - 第三方 DLL 来源与许可证见 [third_party/Everything/README.md](third_party/Everything/README.md)。
 
 ## 关键问题与方案

@@ -3,21 +3,66 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// 便携数据目录：配置文件、catalog、urls、icons 等统一存放在 quicklaunch.exe 所在目录。
+/// 应用本地数据根目录：Windows 为 `%LOCALAPPDATA%\quicklaunch`（非 Windows 为 `./data/quicklaunch`）。
+/// 按配置同步标准 v1，可同步配置放在其 `config\` 子目录，`secrets\` 永久不同步。
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                return dir.to_path_buf();
+        if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+            if !v.is_empty() {
+                return PathBuf::from(v).join("quicklaunch");
             }
         }
-        PathBuf::from(".")
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("AppData")
+                    .join("Local")
+                    .join("quicklaunch");
+            }
+        }
+        PathBuf::from("data").join("quicklaunch")
     }
     #[cfg(not(windows))]
     {
-        PathBuf::from("./data")
+        PathBuf::from("./data/quicklaunch")
     }
+}
+
+/// 可同步配置目录：`%LOCALAPPDATA%\quicklaunch\config\`，配置文件与网址数据保存在同一目录。
+pub fn config_dir() -> PathBuf {
+    data_dir().join("config")
+}
+
+/// 凭据目录：`%LOCALAPPDATA%\quicklaunch\secrets\`，按同步标准永久不同步。
+pub fn secrets_dir() -> PathBuf {
+    data_dir().join("secrets")
+}
+
+/// 程序安装目录（quicklaunch.exe 所在目录），用于清单文件与自更新，不属于同步配置目录。
+pub fn install_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.to_path_buf();
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// 配置同步标准 v1 清单：放在安装根目录（与 quicklaunch.exe 同级）。
+pub const CONFIG_SYNC_MANIFEST: &str = include_str!("../config-sync.manifest.json");
+
+/// 确保安装根目录存在标准清单（旧版 exe 同目录升级后也能被软件管理器识别）。
+pub fn ensure_config_sync_manifest() {
+    let _ = ensure_config_sync_manifest_in(&install_dir());
+}
+
+fn ensure_config_sync_manifest_in(dir: &std::path::Path) -> std::io::Result<()> {
+    let path = dir.join("config-sync.manifest.json");
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(CONFIG_SYNC_MANIFEST) {
+        return Ok(());
+    }
+    std::fs::write(path, CONFIG_SYNC_MANIFEST)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,9 +604,42 @@ enabled = true
 
     #[cfg(windows)]
     #[test]
-    fn data_dir_is_the_exe_directory() {
-        let exe = std::env::current_exe().expect("current exe");
-        let expected = exe.parent().expect("exe parent").to_path_buf();
+    fn data_dir_uses_local_appdata() {
+        let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let expected = PathBuf::from(local).join("quicklaunch");
         assert_eq!(data_dir(), expected);
+        assert_eq!(config_dir(), expected.join("config"));
+        assert_eq!(secrets_dir(), expected.join("secrets"));
+        assert_ne!(data_dir(), install_dir());
+    }
+
+    #[test]
+    fn config_sync_manifest_is_standard_v1() {
+        let value: serde_json::Value =
+            serde_json::from_str(CONFIG_SYNC_MANIFEST).expect("manifest json");
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["app_id"], "quicklaunch");
+        assert!(CONFIG_SYNC_MANIFEST.len() <= 64 * 1024);
+    }
+
+    #[test]
+    fn ensure_manifest_creates_and_repairs_install_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "ql-manifest-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ensure_config_sync_manifest_in(&dir).unwrap();
+        let path = dir.join("config-sync.manifest.json");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG_SYNC_MANIFEST);
+        std::fs::write(&path, "{broken").unwrap();
+        ensure_config_sync_manifest_in(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG_SYNC_MANIFEST);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

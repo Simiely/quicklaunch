@@ -16,10 +16,12 @@ repo-kit.sarif
 **/*.rs.bk
 *.pdb
 
-# QuickLaunch 便携运行时数据（绝不入库）
+# QuickLaunch 运行时数据（绝不入库）
 /config.toml
 /catalog.json
 /urls.json
+/state.json
+/local-state.json
 /icons/
 /preview.html
 /reload.signal

@@ -64,6 +64,8 @@ fn run_main() -> Result<(), String> {
     if args.get(1).map(String::as_str) == Some("--apply-update") {
         return updater::run_apply_helper_cli(&args);
     }
+    // 配置同步标准 v1 清单：安装根目录与 exe 同级；旧版升级后首次启动自动补齐。
+    config::ensure_config_sync_manifest();
     // 新版启动握手：读取 token，真正写就绪标记要等主窗口与热键初始化成功之后；
     // 仅“进程能启动”不算就绪，避免新版本初始化失败后仍被助手误判成功并删除备份。
     let update_ready_token = args
@@ -108,12 +110,14 @@ fn run_main() -> Result<(), String> {
         updater::cleanup_update_artifacts();
     }
 
-    let dir = config::data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    std::fs::create_dir_all(config::config_dir())
+        .map_err(|e| format!("创建配置目录失败: {e}"))?;
+    std::fs::create_dir_all(config::secrets_dir())
+        .map_err(|e| format!("创建凭据目录失败: {e}"))?;
 
-    let repo = Repository::new(dir);
-    // 首次启动自动从 config.toml / urls.json / catalog.json 导入到 state.json；
-    // 文件损坏会明确报错并保留原文件，不空数据覆盖。
+    let repo = Repository::from_data_dir();
+    // 首次启动自动从旧版 exe 同目录的 state.json 或 config.toml / urls.json / catalog.json
+    // 迁移到 %LOCALAPPDATA%\quicklaunch；文件损坏会明确报错并保留原文件，不空数据覆盖。
     let initial = repo.load()?;
     let cfg = &initial.config;
     let roots: Vec<PathBuf> = cfg.scan.extra_folders.iter().map(PathBuf::from).collect();

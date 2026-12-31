@@ -10,23 +10,27 @@ topics: [desktop]
 defines: usage-guide
 source_type: code
 source: src/config.rs
-last_reviewed: 2026-12-30
+last_reviewed: 2026-12-31
 related: ["docs.mcp:see-also"]
 ---
 # QuickLaunch 使用指南
 
 本页是 QuickLaunch 日常使用的权威入口。配置键以 `src/config.rs` 为准。
 
-## 启动与便携数据
+## 启动与数据目录
 
-- 直接运行 `quicklaunch.exe`，程序常驻系统托盘。首次启动会在 exe 同目录创建 `state.json`（旧版会自动导入既有 `config.toml`/`urls.json`/`catalog.json`）。
+- 直接运行 `quicklaunch.exe`，程序常驻系统托盘。首次启动会在 exe 同目录生成 `config-sync.manifest.json`，并把旧版数据自动迁移到 `%LOCALAPPDATA%\quicklaunch\`（旧版 exe 同目录的 `state.json` 或更早的 `config.toml`/`urls.json`/`catalog.json` 会被导入，原文件保留不动）。
 - 默认开启「开机自启」：登录 Windows 时自动在后台启动并常驻托盘，启动项写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `QuickLaunch`，可在设置「基本设置 → 唤起与结果 → 开机自启」关闭，或通过 `startup.with_windows = false` 配置关闭。
-- 配置、条目事实、网址和注解都保存在 exe 所在目录（便携模式）：
-  - `state.json`：热键、扫描路径、最大结果数、文件后端与排序、窗口效果、详情/预览开关、Agent 开关、网址书签、条目注解
-  - `state.json.bak`：上一次成功提交的备份
+- 可同步配置统一位于 `%LOCALAPPDATA%\quicklaunch\config\`（配置与网址在同一目录，供软件管理器配置同步使用）：
+  - `settings.json`：热键、扫描路径、最大结果数、文件后端与排序、窗口效果、详情/预览开关、Agent 开关等设置
+  - `urls.json`：网址书签、标签、备注、分组、置顶、隐藏与排序（与配置同目录）
+  - `config-sync.manifest.json`：安装在 exe 同目录的配置同步标准 v1 清单（`schema: 1`, `app_id: "quicklaunch"`）
+- 本机运行数据不进入同步目录，保存在 `%LOCALAPPDATA%\quicklaunch\`：
+  - `local-state.json`：本机扫描到的快捷方式等条目及其注解（`.bak` 为上一次成功提交的备份）
   - `icons/`：网址 favicon 缓存（`host-*.ico` 为同一站点共享图标）
-  - `preview.html` / `reload.signal`：卡片预览与热重载信号
-- 迁移机器时把 exe、`state.json` 与 `icons/` 一起复制即可；Everything 后端不要求复制 DLL。
+  - `usage.json`：使用统计；`preview.html` / `reload.signal`：卡片预览与热重载信号
+  - `secrets/`：预留凭据目录，按标准永久不同步
+- 迁移机器时优先用软件管理器的配置同步，或复制 `config\settings.json` 与 `config\urls.json`；Everything 后端不要求复制 DLL。
 
 ## 热键与窗口
 
@@ -40,7 +44,7 @@ related: ["docs.mcp:see-also"]
 
 ### 应用与网址
 
-- 扫描开始菜单、桌面与附加目录的 `.lnk` / `.exe` 快捷方式，以及 `state.json` 中的网址；附加目录最多递归 3 层，跳过隐藏/系统条目与常见依赖/构建目录，并限制单次扫描的条目与结果数。
+- 扫描开始菜单、桌面与附加目录的 `.lnk` / `.exe` 快捷方式，以及 `config\urls.json` 中的网址；附加目录最多递归 3 层，跳过隐藏/系统条目与常见依赖/构建目录，并限制单次扫描的条目与结果数。
 - 检索字段：显示名、标签、备注、来源关键词；支持中文名称与拼音/首字母检索。
 - 条目注解：标签、备注、分组、收藏置顶、隐藏、排序权重；可通过 MCP 或设置窗口维护。
 - 输入框下方的旧提示词按钮已删除；详见 [MCP 与本地管理](mcp.md)。
@@ -72,7 +76,7 @@ related: ["docs.mcp:see-also"]
 - 「基本设置」可调整热键、最大结果数、开机自启、扫描来源、附加扫描目录、窗口效果和是否显示详情。
 - 「Agent 与网页」可开关 Agent 接入（MCP）并打开本地管理网页。
 - 「关于与更新」可手动检查更新、查看版本说明与安装包大小、下载并安装；安装前会展示状态与进度，安装失败自动回滚；程序目录不可写时可点「手动下载」。
-- 命令行 `quicklaunch --check-update`：退出码 `0` 已是最新、`3` 发现新版本、`1` 检查失败。更新助手会在 `update/apply.log` 记录替换与回滚结果；正常启动不会联网，也不会改动 `state.json`、`icons/` 与配置。
+- 命令行 `quicklaunch --check-update`：退出码 `0` 已是最新、`3` 发现新版本、`1` 检查失败。更新助手会在 `update/apply.log` 记录替换与回滚结果；正常启动不会联网，只替换 `quicklaunch.exe`，不会改动 `%LOCALAPPDATA%\quicklaunch` 下的配置、网址与图标缓存。
 
 ## 相关文档
 

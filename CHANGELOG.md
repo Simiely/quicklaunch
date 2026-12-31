@@ -2,6 +2,16 @@
 
 本项目从 v0.2.5 起按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格记录；版本号与 `Cargo.toml` 一致。
 
+## v0.3.17 — 2026-12-31
+
+### 新增与优化
+
+- **配置同步标准 v1 适配**：QuickLaunch 的配置与网址改为存放到 `%LOCALAPPDATA%\quicklaunch\config\`，其中 `settings.json` 保存应用设置、`urls.json` 保存全部网址书签（含名称、地址、标签、备注、分组、置顶、隐藏、排序），两文件同目录，可直接由软件管理器按标准 v1 同步；`secrets\` 预留且永久不同步。
+- **本机数据与同步数据分离**：本机快捷方式等非网址条目及其注解保存在 `%LOCALAPPDATA%\quicklaunch\local-state.json`，`icons/`、`usage.json`、`preview.html`、`reload.signal` 留在运行目录，不进入同步包；只有 `config\` 内容参与同步，且修改配置或网址时只写对应文件。
+- **标准清单与旧数据迁移**：exe 同目录新增并自动确保 `config-sync.manifest.json`（`schema: 1`, `app_id: "quicklaunch"`）；首次启动自动从旧版 exe 同目录的 `state.json` 或 `config.toml`/`urls.json`/`catalog.json` 拆分迁移到新布局，旧文件保留不动。
+- **保留旧版自更新兼容**：发布 zip 仍只含 `quicklaunch.exe`，旧版自更新器可正常升级；清单在首次启动时自动生成，升级只替换 exe，不改动配置、网址与图标缓存。
+- **测试**：`cargo test` 97 项通过（1 项 ignored）；新增配置/网址分目录存储、独立写入、旧 `state.json` 迁移、清单生成修复等单元测试；本地门禁通过。
+
 ## v0.3.16 — 2026-12-31
 
 ### 新增与优化
