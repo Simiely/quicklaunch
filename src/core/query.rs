@@ -8,7 +8,7 @@
 //! - 中文仍支持全拼 / 拼音首字母 / 子序列（如 `wx` → 微信、`csbg` → 测试报告）；
 //! - 含通配符/Everything 语法的查询保留后端顺序，不在这里按字面重排。
 
-use crate::core::item::Item;
+use crate::core::item::{EntryKind, Item};
 use pinyin::ToPinyinMulti;
 
 /// 单条查询结果：条目 + 命中分数（越大越靠前）。
@@ -266,6 +266,14 @@ fn match_score(item: &Item, q: &str) -> Option<u32> {
     for kw in &item.fact.keywords {
         if lower(kw).contains(&q) {
             score = score.max(15);
+        }
+    }
+
+    // 网址按地址检索：名称/备注不匹配时，允许直接输入域名或地址片段命中。
+    // 分数低于名称/标签命中，高于普通备注关键词，避免压过同名应用。
+    if item.fact.kind == EntryKind::Url && !item.fact.target.is_empty() {
+        if lower(&item.fact.target).contains(&q) {
+            score = score.max(45);
         }
     }
 
@@ -770,5 +778,25 @@ mod tests {
             10,
         );
         assert_eq!(out[0].item.fact.name, "微信.lnk");
+    }
+
+    #[test]
+    fn url_entry_matches_its_address() {
+        let item = Item {
+            fact: crate::core::item::Fact {
+                id: crate::core::item::ItemId::new("url", "https://github.com/Simiely/quicklaunch"),
+                kind: EntryKind::Url,
+                name: "代码托管".to_string(),
+                target: "https://github.com/Simiely/quicklaunch".to_string(),
+                source: "url".to_string(),
+                keywords: Vec::new(),
+            },
+            annotation: Default::default(),
+        };
+        let items = vec![item];
+        assert_eq!(search(&items, "github.com").len(), 1);
+        assert_eq!(search(&items, "GITHUB.COM/SIMIELY").len(), 1);
+        assert!(search(&items, "gitlab.com").is_empty());
+        assert_eq!(search(&items, "代码托管").len(), 1);
     }
 }

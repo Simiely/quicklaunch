@@ -1338,7 +1338,110 @@ fn skip_scan_dir(name: &str) -> bool {
         .any(|d| name.eq_ignore_ascii_case(d))
 }
 
-fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize, budget: &mut ScanBudget) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShortcutOrigin {
+    StartMenu,
+    Desktop,
+    Extra,
+}
+
+struct ScannedShortcut {
+    dedupe_key: String,
+    name: String,
+    origin: ShortcutOrigin,
+    real_target: String,
+    workdir: String,
+    fact: Fact,
+}
+
+fn normalize_dedupe_text(s: &str) -> String {
+    s.trim().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// 「卸载 / Uninstall」这类通用名称可能对应完全不同的程序，不参与按名称去重。
+fn is_generic_shortcut_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    n == "卸载"
+        || n == "卸载程序"
+        || n.starts_with("卸载 ")
+        || n == "uninstall"
+        || n == "uninstaller"
+        || n.starts_with("uninstall ")
+}
+
+fn skip_scan_subdir(origin: ShortcutOrigin, depth: usize, name: &str) -> bool {
+    if skip_scan_dir(name) {
+        return true;
+    }
+    // 开始菜单 Programs\Startup 是开机启动项，不是常规应用入口；避免与主快捷方式重复，
+    // 也避免保留 `--background` 这类启动项参数而丢掉正常启动入口。
+    origin == ShortcutOrigin::StartMenu
+        && depth <= 1
+        && (name.eq_ignore_ascii_case("Startup") || name == "启动")
+}
+
+fn dedupe_scanned_shortcuts(entries: Vec<ScannedShortcut>) -> Vec<Fact> {
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_name_origins: HashMap<String, ShortcutOrigin> = HashMap::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        let primary = format!("K:{}", entry.dedupe_key);
+        if seen_keys.contains(&primary) {
+            continue;
+        }
+        let name_key = entry.name.trim().to_lowercase();
+        let generic = name_key.is_empty() || is_generic_shortcut_name(&name_key);
+        let mut keys = vec![primary];
+        let mut cross_origin_duplicate = false;
+        if !generic {
+            // 同名且真实目标相同：忽略参数差异（如 Adobe AE 桌面快捷方式带 `-m`）。
+            if !entry.real_target.trim().is_empty() {
+                keys.push(format!(
+                    "NT:{}\0{}",
+                    name_key,
+                    normalize_dedupe_text(&entry.real_target)
+                ));
+            }
+            // 同名且工作目录相同：MSI 广告式快捷方式可能解析出不同的 Installed 别名。
+            if !entry.workdir.trim().is_empty() {
+                keys.push(format!(
+                    "NW:{}\0{}",
+                    name_key,
+                    normalize_dedupe_text(&entry.workdir)
+                ));
+            }
+            // 桌面与开始菜单同名的应用入口视为重复（含主程序与启动器/辅助程序目标不一致的情况）。
+            if entry.origin != ShortcutOrigin::Extra {
+                if let Some(prev_origin) = seen_name_origins.get(&name_key) {
+                    if *prev_origin != entry.origin {
+                        cross_origin_duplicate = true;
+                    }
+                }
+            }
+        }
+        if cross_origin_duplicate || keys.iter().any(|k| seen_keys.contains(k)) {
+            continue;
+        }
+        for k in keys {
+            seen_keys.insert(k);
+        }
+        if !generic && entry.origin != ShortcutOrigin::Extra {
+            seen_name_origins
+                .entry(name_key)
+                .or_insert(entry.origin);
+        }
+        out.push(entry.fact);
+    }
+    out
+}
+
+fn walk(
+    dir: &Path,
+    origin: ShortcutOrigin,
+    out: &mut Vec<ScannedShortcut>,
+    depth: usize,
+    budget: &mut ScanBudget,
+) {
     use std::os::windows::fs::MetadataExt;
     // 附加目录可能指向文档/项目等大目录：限制递归深度、全局检查条目数与结果数，
     // 并跳过隐藏/系统/重解析点与依赖/构建目录，保证启动和保存都不会被扫描拖死。
@@ -1367,10 +1470,10 @@ fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize, budget: &mut Sc
             let skip = path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .map(skip_scan_dir)
+                .map(|name| skip_scan_subdir(origin, depth, name))
                 .unwrap_or(false);
             if !skip {
-                walk(&path, out, depth + 1, budget);
+                walk(&path, origin, out, depth + 1, budget);
             }
             continue;
         }
@@ -1393,6 +1496,8 @@ fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize, budget: &mut Sc
         let name = stem.to_string();
         let target = path.to_string_lossy().to_string();
         let mut dedupe_key = target.to_lowercase();
+        let mut real_target = String::new();
+        let mut resolved_workdir = String::new();
         let mut keywords = vec![dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -1404,6 +1509,7 @@ fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize, budget: &mut Sc
             if let Some((real, workdir, arguments)) = unsafe { resolve_lnk(&path) } {
                 if !real.is_empty() {
                     dedupe_key = shortcut_dedupe_key(&real, &arguments);
+                    real_target = real.clone();
                     keywords.push(real.clone());
                     if let Some(rstem) = PathBuf::from(&real)
                         .file_stem()
@@ -1414,36 +1520,48 @@ fn walk(dir: &Path, out: &mut Vec<(String, Fact)>, depth: usize, budget: &mut Sc
                         }
                     }
                 }
+                resolved_workdir = workdir.clone();
                 if !workdir.is_empty() && workdir != folder.to_string_lossy() {
                     keywords.push(workdir);
                 }
             }
+        } else {
+            real_target = target.clone();
         }
-        out.push((
+        out.push(ScannedShortcut {
             dedupe_key,
-            make_fact(target.clone(), name, target, "shortcut", keywords),
-        ));
+            name: name.clone(),
+            origin,
+            real_target,
+            workdir: resolved_workdir,
+            fact: make_fact(target.clone(), name, target, "shortcut", keywords),
+        });
     }
 }
 
 /// 扫描开始菜单、桌面及用户附加文件夹；`start_menu` / `desktop` 控制两类系统目录是否纳入。
 pub fn scan_shortcuts(roots: &[PathBuf], start_menu: bool, desktop: bool) -> Vec<Fact> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut wanted: Vec<u32> = Vec::new();
+    let mut dirs: Vec<(PathBuf, ShortcutOrigin)> = Vec::new();
+    let mut wanted: Vec<(u32, ShortcutOrigin)> = Vec::new();
     if start_menu {
-        wanted.push(CSIDL_PROGRAMS);
-        wanted.push(CSIDL_COMMON_PROGRAMS);
+        wanted.push((CSIDL_PROGRAMS, ShortcutOrigin::StartMenu));
+        wanted.push((CSIDL_COMMON_PROGRAMS, ShortcutOrigin::StartMenu));
     }
     if desktop {
-        wanted.push(CSIDL_DESKTOP);
-        wanted.push(CSIDL_COMMON_DESKTOPDIRECTORY);
+        wanted.push((CSIDL_DESKTOP, ShortcutOrigin::Desktop));
+        wanted.push((CSIDL_COMMON_DESKTOPDIRECTORY, ShortcutOrigin::Desktop));
     }
-    for cs in wanted {
+    for (cs, origin) in wanted {
         if let Some(p) = folder_path(cs) {
-            dirs.push(p);
+            dirs.push((p, origin));
         }
     }
-    dirs.extend(roots.iter().cloned());
+    dirs.extend(
+        roots
+            .iter()
+            .cloned()
+            .map(|p| (p, ShortcutOrigin::Extra)),
+    );
 
     let mut facts = Vec::new();
     let mut budget = ScanBudget {
@@ -1453,22 +1571,19 @@ pub fn scan_shortcuts(roots: &[PathBuf], start_menu: bool, desktop: bool) -> Vec
     };
     // IShellLinkW/IPersistFile 需要 COM；若调用线程已初始化（S_FALSE）则配对 CoUninitialize。
     let com_hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-    for dir in dirs {
+    for (dir, origin) in dirs {
         if budget.exhausted(facts.len()) {
             break;
         }
         // 根目录本身可能不可读或重复；按目录完整路径去重，避免用户重复添加同一目录。
-        walk(&dir, &mut facts, 0, &mut budget);
+        walk(&dir, origin, &mut facts, 0, &mut budget);
     }
     if com_hr >= 0 {
         unsafe { CoUninitialize() };
     }
-    // 同一程序常同时出现在「当前用户」与「所有用户」开始菜单里，按解析后的真实目标/完整路径去重，保留先扫到的。
-    let mut seen = std::collections::HashSet::new();
-    facts
-        .into_iter()
-        .filter_map(|(key, fact)| seen.insert(key).then_some(fact))
-        .collect()
+    // 同一程序常同时出现在当前用户/所有用户开始菜单和桌面：按真实目标+参数、同名同目标、
+    // 同名同工作目录、以及桌面/开始菜单同名入口去重，保留先扫到的（开始菜单优先）。
+    dedupe_scanned_shortcuts(facts)
 }
 /// 修饰键位掩码：Win / Alt / Ctrl / Shift。
 pub fn parse_modifiers(names: &[String]) -> u32 {
@@ -12814,6 +12929,94 @@ mod tests {
         );
     }
 
+    fn scanned(
+        key: &str,
+        name: &str,
+        origin: ShortcutOrigin,
+        real_target: &str,
+        workdir: &str,
+    ) -> ScannedShortcut {
+        let path = format!(r"C:\shortcuts\{}-{}.lnk", origin_label(origin), key);
+        ScannedShortcut {
+            dedupe_key: key.to_string(),
+            name: name.to_string(),
+            origin,
+            real_target: real_target.to_string(),
+            workdir: workdir.to_string(),
+            fact: make_fact(path.clone(), name.to_string(), path, "shortcut", Vec::new()),
+        }
+    }
+
+    fn origin_label(origin: ShortcutOrigin) -> &'static str {
+        match origin {
+            ShortcutOrigin::StartMenu => "sm",
+            ShortcutOrigin::Desktop => "dt",
+            ShortcutOrigin::Extra => "ex",
+        }
+    }
+
+    #[test]
+    fn shortcut_dedupe_merges_desktop_and_start_menu_copies() {
+        // Adobe AE：同名同目标，仅参数不同。
+        let entries = vec![
+            scanned("ae-sm", "Adobe After Effects 2026", ShortcutOrigin::StartMenu, r"C:\Program Files\Adobe\AfterFX.exe", r"C:\Program Files\Adobe"),
+            scanned("ae-dt", "Adobe After Effects 2026", ShortcutOrigin::Desktop, r"C:\Program Files\Adobe\AfterFX.exe", r"C:\Program Files\Adobe"),
+        ];
+        let facts = dedupe_scanned_shortcuts(entries);
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].target.contains("sm-ae-sm"));
+
+        // 小丸工具箱：同名、目标不同但工作目录相同（MSI 广告式快捷方式）。
+        let entries = vec![
+            scanned("xw-sm", "小丸工具箱", ShortcutOrigin::StartMenu, r"C:\WINDOWS\Installer\{GUID}\xiaowan.exe_C91A.exe", r"D:\Tool\MarukoToolbox\"),
+            scanned("xw-dt", "小丸工具箱", ShortcutOrigin::Desktop, r"C:\WINDOWS\Installer\{GUID}\xiaowan.exe1_A807.exe", r"D:\Tool\MarukoToolbox\"),
+        ];
+        assert_eq!(dedupe_scanned_shortcuts(entries).len(), 1);
+
+        // Argus：桌面与开始菜单同名，目标分别是主程序与启动器，也按同名应用去重。
+        let entries = vec![
+            scanned("argus-sm", "Argus", ShortcutOrigin::StartMenu, r"C:\Program Files\Argus\argus.exe", r"C:\Program Files\Argus"),
+            scanned("argus-dt", "Argus", ShortcutOrigin::Desktop, r"C:\Program Files\Argus Privileged\argus-launcher.exe", r"C:\Program Files\Argus Privileged"),
+        ];
+        let facts = dedupe_scanned_shortcuts(entries);
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].target.contains("sm-argus-sm"));
+    }
+
+    #[test]
+    fn shortcut_dedupe_keeps_distinct_apps_and_generic_uninstallers() {
+        // 同名不同参数的独立入口（DaVinci Resolve / Proxy Generator）必须保留。
+        let entries = vec![
+            scanned("resolve", "DaVinci Resolve", ShortcutOrigin::StartMenu, r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe", r"C:\Program Files\Blackmagic Design\DaVinci Resolve"),
+            scanned("proxy", "DaVinci Resolve Proxy Generator", ShortcutOrigin::StartMenu, r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe", r"C:\Program Files\Blackmagic Design\DaVinci Resolve"),
+        ];
+        assert_eq!(dedupe_scanned_shortcuts(entries).len(), 2);
+
+        // 通用「卸载」名称对应不同产品，不能合并。
+        let entries = vec![
+            scanned("un-sm", "卸载", ShortcutOrigin::StartMenu, r"C:\Program Files\Tencent\Yuanbao\uninstall.exe", r"C:\Program Files\Tencent\Yuanbao"),
+            scanned("un-dt", "卸载", ShortcutOrigin::Desktop, r"C:\Windows\SysWOW64\msiexec.exe", r"C:\Windows\Temp"),
+            scanned("un2-sm", "Uninstall", ShortcutOrigin::StartMenu, r"C:\Program Files (x86)\RayLink\uninst.exe", r"C:\Program Files (x86)\RayLink"),
+            scanned("un2-dt", "Uninstall", ShortcutOrigin::Desktop, r"C:\Program Files\TEAM R2R\unins000.exe", r"C:\Program Files\TEAM R2R"),
+        ];
+        assert_eq!(dedupe_scanned_shortcuts(entries).len(), 4);
+
+        // 附加目录中的同名入口不按跨来源同名规则误合并。
+        let entries = vec![
+            scanned("extra-sm", "工具", ShortcutOrigin::StartMenu, r"C:\Apps\A\a.exe", r"C:\Apps\A"),
+            scanned("extra-dir", "工具", ShortcutOrigin::Extra, r"D:\Docs\B\b.exe", r"D:\Docs\B"),
+        ];
+        assert_eq!(dedupe_scanned_shortcuts(entries).len(), 2);
+    }
+
+    #[test]
+    fn shortcut_scan_skips_start_menu_startup_directory() {
+        assert!(skip_scan_subdir(ShortcutOrigin::StartMenu, 0, "Startup"));
+        assert!(skip_scan_subdir(ShortcutOrigin::StartMenu, 1, "启动"));
+        assert!(!skip_scan_subdir(ShortcutOrigin::Desktop, 0, "Startup"));
+        assert!(!skip_scan_subdir(ShortcutOrigin::StartMenu, 0, "Adobe"));
+    }
+
     #[test]
     fn shortcut_scan_sources_changed_ignores_unrelated_url_file() {
         let base = ScanConfig {
@@ -13190,8 +13393,8 @@ mod tests {
             max_visited: SHORTCUT_SCAN_MAX_ENTRIES,
             max_facts: SHORTCUT_SCAN_MAX_FACTS,
         };
-        walk(&root, &mut out, 0, &mut budget);
-        let names: Vec<&str> = out.iter().map(|(_, f)| f.name.as_str()).collect();
+        walk(&root, ShortcutOrigin::Extra, &mut out, 0, &mut budget);
+        let names: Vec<&str> = out.iter().map(|s| s.fact.name.as_str()).collect();
         assert!(names.contains(&"top"));
         assert!(names.contains(&"leaf"));
         assert!(!names.contains(&"deep"));
@@ -13211,13 +13414,13 @@ mod tests {
         }
         let mut out = Vec::new();
         let mut entry_budget = ScanBudget { visited: 0, max_visited: 3, max_facts: 100 };
-        walk(&root, &mut out, 0, &mut entry_budget);
+        walk(&root, ShortcutOrigin::Extra, &mut out, 0, &mut entry_budget);
         assert_eq!(entry_budget.visited, 3);
         assert_eq!(out.len(), 3);
 
         let mut out = Vec::new();
         let mut fact_budget = ScanBudget { visited: 0, max_visited: 100, max_facts: 2 };
-        walk(&root, &mut out, 0, &mut fact_budget);
+        walk(&root, ShortcutOrigin::Extra, &mut out, 0, &mut fact_budget);
         assert_eq!(out.len(), 2);
         assert!(fact_budget.visited <= 3);
         let _ = std::fs::remove_dir_all(&root);

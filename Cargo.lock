@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "quicklaunch"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "pinyin",
  "serde",
