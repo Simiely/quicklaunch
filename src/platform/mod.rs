@@ -35,6 +35,8 @@ pub fn run(
 ) -> Result<(), String> {
     // 本地管理网页随主进程启动；端口冲突时自动顺延，失败不影响启动器本体。
     let _ = crate::web::ensure_started();
+    // 启动时预热静态检索索引（约 1ms 量级），避免第一次按键才触发构建。
+    catalog.warm_search_index();
     let app = win::App {
         catalog,
         max_results: clamp_max_results(search.max_results),

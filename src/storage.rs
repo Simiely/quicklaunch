@@ -39,6 +39,6 @@ impl CatalogStore {
     /// 便捷定位：按 ID 删除条目（用于卸载来源后的清理，预留）。
     #[allow(dead_code)]
     pub fn remove(&self, catalog: &mut Catalog, id: &ItemId) {
-        catalog.items.retain(|i| &i.fact.id != id);
+        catalog.delete(id);
     }
 }

@@ -4145,6 +4145,7 @@ unsafe fn exclude_result_at(app: &mut App, idx: usize) {
         if persist_hidden_item(&id) {
             if let Some(item) = app.catalog.items.iter_mut().find(|i| i.fact.id == id) {
                 item.annotation.hidden = true;
+                app.catalog.invalidate_search_index();
             }
             remove_result_row(app, idx);
         }
@@ -8094,6 +8095,7 @@ unsafe fn settings_apply(hwnd: HWND, st: &mut SettingsState) -> Result<(), Strin
         }
         // 使用事务提交后的 Catalog 快照，不再由设置窗口写回旧 Catalog
         a.catalog = saved_state.catalog;
+        a.catalog.invalidate_search_index();
         // 清掉网址图标内存缓存（磁盘缓存文件不变，下次绘制重新加载）。
         // 缺图标的网址由结果列表实际请求图标时按需拉取，不在保存时全量预取。
         a.icon_store.remove_url_icons();
@@ -11391,6 +11393,7 @@ unsafe fn reload_from_disk(hwnd: HWND, app: &mut App) {
         return;
     };
     app.catalog = catalog;
+    app.catalog.warm_search_index();
     app.max_results = clamp_max_results(cfg.search.max_results);
     app.file_backend = cfg.search.file_backend;
     app.file_sort = cfg.search.file_sort;

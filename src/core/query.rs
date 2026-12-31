@@ -239,64 +239,246 @@ fn name_match_score(name: &str, q: &str) -> u32 {
     score
 }
 
-/// 子串/拼音/缩写命中分数：名称 > 标签 > 备注/关键词。
-fn match_score(item: &Item, q: &str) -> Option<u32> {
-    let q = lower(q);
-    if q.is_empty() {
-        return Some(0);
-    }
+/// 预计算后的单条检索数据：名称小写、拼音/缩写结构、注解与网址检索串。
+/// 只依赖 Catalog 条目内容，不写回状态文件；条目变更时整体重建即可。
+#[derive(Debug)]
+struct PreparedItem {
+    item_index: usize,
+    name_lower: String,
+    name_has_cjk: bool,
+    ascii_folded: Vec<char>,
+    word_starts: Vec<bool>,
+    pinyin: Vec<(String, String)>,
+    annotation_display_name_lower: Option<String>,
+    tags_lower: Vec<String>,
+    note_lower: Option<String>,
+    keywords_lower: Vec<String>,
+    url_target_lower: Option<String>,
+}
 
-    let mut score = name_match_score(item.display_name(), &q);
-
-    for tag in &item.annotation.tags {
-        let t = lower(tag);
-        if t == q {
-            score = score.max(80);
-        } else if t.contains(&q) {
-            score = score.max(40);
+impl PreparedItem {
+    fn build(item_index: usize, item: &Item) -> Self {
+        let name = item.display_name();
+        let chars: Vec<char> = name.chars().collect();
+        let ascii_folded: Vec<char> = chars
+            .iter()
+            .map(|c| if c.is_ascii() { c.to_ascii_lowercase() } else { *c })
+            .collect();
+        let word_starts: Vec<bool> = chars
+            .iter()
+            .enumerate()
+            .map(|(i, _)| i == 0 || !chars[i - 1].is_alphanumeric())
+            .collect();
+        let name_has_cjk = chars.iter().any(|c| is_cjk(*c));
+        let pinyin = if name_has_cjk {
+            pinyin_forms(name)
+        } else {
+            Vec::new()
+        };
+        let url_target_lower = if item.fact.kind == EntryKind::Url && !item.fact.target.is_empty() {
+            Some(lower(&item.fact.target))
+        } else {
+            None
+        };
+        Self {
+            item_index,
+            name_lower: lower(name),
+            name_has_cjk,
+            ascii_folded,
+            word_starts,
+            pinyin,
+            annotation_display_name_lower: item
+                .annotation
+                .display_name
+                .as_deref()
+                .map(lower),
+            tags_lower: item.annotation.tags.iter().map(|t| lower(t)).collect(),
+            note_lower: item.annotation.note.as_deref().map(lower),
+            keywords_lower: item.fact.keywords.iter().map(|k| lower(k)).collect(),
+            url_target_lower,
         }
     }
 
-    for text in item.annotation.search_text() {
-        if lower(text).contains(&q) {
+    fn ascii_subsequence(&self, qv: &[char]) -> Option<u32> {
+        if qv.len() < 2 || qv.len() > 12 {
+            return None;
+        }
+        let folded = &self.ascii_folded;
+        let word_starts = &self.word_starts;
+        let first_q = qv[0];
+        let mut best: u32 = 0;
+        for start in 0..folded.len() {
+            if folded[start] != first_q {
+                continue;
+            }
+            let mut qi = 1usize;
+            let mut last = start;
+            let mut all_word_start = word_starts[start];
+            let mut contiguous = true;
+            let mut j = start + 1;
+            while qi < qv.len() && j < folded.len() {
+                if folded[j] == qv[qi] {
+                    contiguous &= j == last + 1;
+                    last = j;
+                    all_word_start &= word_starts[j];
+                    qi += 1;
+                }
+                j += 1;
+            }
+            if qi != qv.len() {
+                continue;
+            }
+            let start_word = word_starts[start];
+            let sc = if all_word_start {
+                88
+            } else if start_word {
+                72
+            } else if contiguous {
+                60
+            } else {
+                42
+            };
+            best = best.max(sc);
+            if all_word_start {
+                break;
+            }
+        }
+        (best > 0).then_some(best)
+    }
+
+    fn name_score(&self, q: &str, ascii_q: Option<&[char]>) -> u32 {
+        if self.name_lower.starts_with(q) {
+            return 100;
+        }
+        let mut score: u32 = 0;
+        if self.name_lower.contains(q) {
+            score = score.max(60);
+        }
+        if let Some(qv) = ascii_q {
+            if let Some(s) = self.ascii_subsequence(qv) {
+                score = score.max(s);
+            }
+            if self.name_has_cjk {
+                for (full, initials) in &self.pinyin {
+                    // 拼音首字母/全拼前缀要排在“恰好同字母开头的英文文件名”之前：
+                    // 否则 wx 会被大量 wx*.dll 占满前 30，微信（拼音首字母 wx）反而被挤掉。
+                    if full.starts_with(q) {
+                        score = score.max(104);
+                    } else if full.contains(q) {
+                        score = score.max(55);
+                    }
+                    if initials.starts_with(q) {
+                        score = score.max(112);
+                    } else if initials.contains(q) {
+                        score = score.max(45);
+                    }
+                }
+            }
+        }
+        score
+    }
+
+    fn match_score(&self, q: &str, ascii_q: Option<&[char]>) -> Option<u32> {
+        let mut score = self.name_score(q, ascii_q);
+
+        for t in &self.tags_lower {
+            if t == q {
+                score = score.max(80);
+            } else if t.contains(q) {
+                score = score.max(40);
+            }
+        }
+
+        // 注解 search_text() 的语义：仅在有 display_name 覆盖时加入它，随后是 tags、note。
+        if self
+            .annotation_display_name_lower
+            .as_deref()
+            .is_some_and(|t| t.contains(q))
+            || self.tags_lower.iter().any(|t| t.contains(q))
+            || self.note_lower.as_deref().is_some_and(|t| t.contains(q))
+        {
             score = score.max(25);
         }
-    }
 
-    for kw in &item.fact.keywords {
-        if lower(kw).contains(&q) {
-            score = score.max(15);
+        for kw in &self.keywords_lower {
+            if kw.contains(q) {
+                score = score.max(15);
+            }
         }
-    }
 
-    // 网址按地址检索：名称/备注不匹配时，允许直接输入域名或地址片段命中。
-    // 分数低于名称/标签命中，高于普通备注关键词，避免压过同名应用。
-    if item.fact.kind == EntryKind::Url && !item.fact.target.is_empty() {
-        if lower(&item.fact.target).contains(&q) {
-            score = score.max(45);
+        // 网址按地址检索：名称/备注不匹配时，允许直接输入域名或地址片段命中。
+        // 分数低于名称/标签命中，高于普通备注关键词，避免压过同名应用。
+        if let Some(target) = &self.url_target_lower {
+            if target.contains(q) {
+                score = score.max(45);
+            }
         }
-    }
 
-    if score > 0 {
-        Some(score)
-    } else {
-        None
+        (score > 0).then_some(score)
     }
 }
 
-/// 对 Catalog 条目做查询，返回按分数降序的结果。
-///
-/// 规则：
-/// - 注解 `hidden = true` 的条目不进入结果（隐藏条目只通过 MCP `list_items(include_hidden)` 管理）。
-/// - 注解 `pinned = true` 的条目始终排在最前。
-/// - 其余先按分数降序，同分按 `sort_order` 升序（越小越靠前），再按名称稳定排序。
-pub fn search(items: &[Item], query: &str) -> Vec<ScoredItem> {
-    let mut out: Vec<ScoredItem> = items
-        .iter()
-        .filter(|item| !item.annotation.hidden)
-        .filter_map(|item| match_score(item, query).map(|score| ScoredItem { item: item.clone(), score }))
-        .collect();
+/// Catalog 的可复用检索索引：条目变化时重建，键盘输入时只做预计算字段上的比较。
+#[derive(Debug, Default)]
+pub struct SearchIndex {
+    entries: Vec<PreparedItem>,
+}
 
+impl SearchIndex {
+    pub fn build(items: &[Item]) -> Self {
+        Self {
+            entries: items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| PreparedItem::build(i, item))
+                .collect(),
+        }
+    }
+
+    /// 对 Catalog 条目做查询，返回按分数降序的结果。
+    ///
+    /// 规则：
+    /// - 注解 `hidden = true` 的条目不进入结果（隐藏条目只通过 MCP `list_items(include_hidden)` 管理）。
+    /// - 注解 `pinned = true` 的条目始终排在最前。
+    /// - 其余先按分数降序，同分按 `sort_order` 升序（越小越靠前），再按名称稳定排序。
+    pub fn search(&self, items: &[Item], query: &str) -> Vec<ScoredItem> {
+        let q = lower(query);
+        let mut out: Vec<ScoredItem> = Vec::new();
+        if q.is_empty() {
+            out.extend(
+                items
+                    .iter()
+                    .filter(|item| !item.annotation.hidden)
+                    .map(|item| ScoredItem {
+                        item: item.clone(),
+                        score: 0,
+                    }),
+            );
+        } else {
+            let ascii_q: Option<Vec<char>> = is_ascii_alnum_query(&q)
+                .then(|| q.chars().collect());
+            for entry in &self.entries {
+                let Some(item) = items.get(entry.item_index) else {
+                    continue;
+                };
+                if item.annotation.hidden {
+                    continue;
+                }
+                if let Some(score) = entry.match_score(&q, ascii_q.as_deref()) {
+                    out.push(ScoredItem {
+                        item: item.clone(),
+                        score,
+                    });
+                }
+            }
+        }
+
+        sort_scored(&mut out);
+        out
+    }
+}
+
+fn sort_scored(out: &mut [ScoredItem]) {
     out.sort_by(|a, b| {
         b.item
             .annotation
@@ -306,7 +488,11 @@ pub fn search(items: &[Item], query: &str) -> Vec<ScoredItem> {
             .then_with(|| a.item.annotation.sort_order.cmp(&b.item.annotation.sort_order))
             .then_with(|| a.item.display_name().cmp(b.item.display_name()))
     });
-    out
+}
+
+/// 对 Catalog 条目做查询，返回按分数降序的结果（无缓存调用方使用；Catalog 内部复用 SearchIndex）。
+pub fn search(items: &[Item], query: &str) -> Vec<ScoredItem> {
+    SearchIndex::build(items).search(items, query)
 }
 
 /// 本地文件模式专用的名称匹配分数（0 表示未命中）。
@@ -798,5 +984,151 @@ mod tests {
         assert_eq!(search(&items, "GITHUB.COM/SIMIELY").len(), 1);
         assert!(search(&items, "gitlab.com").is_empty());
         assert_eq!(search(&items, "代码托管").len(), 1);
+    }
+
+    fn reference_search(items: &[Item], query: &str) -> Vec<(String, u32)> {
+        let q = lower(query);
+        let mut out: Vec<ScoredItem> = Vec::new();
+        for item in items {
+            if item.annotation.hidden {
+                continue;
+            }
+            if q.is_empty() {
+                out.push(ScoredItem { item: item.clone(), score: 0 });
+                continue;
+            }
+            let mut score = name_match_score(item.display_name(), &q);
+            for tag in &item.annotation.tags {
+                let t = lower(tag);
+                if t == q {
+                    score = score.max(80);
+                } else if t.contains(&q) {
+                    score = score.max(40);
+                }
+            }
+            for text in item.annotation.search_text() {
+                if lower(text).contains(&q) {
+                    score = score.max(25);
+                }
+            }
+            for kw in &item.fact.keywords {
+                if lower(kw).contains(&q) {
+                    score = score.max(15);
+                }
+            }
+            if item.fact.kind == EntryKind::Url
+                && !item.fact.target.is_empty()
+                && lower(&item.fact.target).contains(&q)
+            {
+                score = score.max(45);
+            }
+            if score > 0 {
+                out.push(ScoredItem { item: item.clone(), score });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.item.annotation.pinned.cmp(&a.item.annotation.pinned)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.item.annotation.sort_order.cmp(&b.item.annotation.sort_order))
+                .then_with(|| a.item.display_name().cmp(b.item.display_name()))
+        });
+        out.into_iter()
+            .map(|s| (s.item.fact.id.0.clone(), s.score))
+            .collect()
+    }
+
+    #[test]
+    fn search_index_matches_reference_scoring() {
+        let mut chongqing = item("重庆", Annotation::default());
+        chongqing.annotation.tags = vec!["ChongQing".to_string()];
+        chongqing.annotation.note = Some("备注 Alpha".to_string());
+        chongqing.fact.keywords = vec!["KW-Beta".to_string()];
+        let mut override_name = item("Photoshop", Annotation::default());
+        override_name.annotation.display_name = Some("PS 设计工具".to_string());
+        override_name.annotation.pinned = true;
+        let hidden = item("微信隐藏", Annotation { hidden: true, ..Default::default() });
+        let url = Item {
+            fact: Fact {
+                id: ItemId::new("url", "https://github.com/Simiely/quicklaunch"),
+                kind: EntryKind::Url,
+                name: "代码托管".to_string(),
+                target: "https://github.com/Simiely/quicklaunch".to_string(),
+                source: "url".to_string(),
+                keywords: vec!["repo".to_string()],
+            },
+            annotation: Default::default(),
+        };
+        let items = vec![
+            chongqing,
+            override_name,
+            hidden,
+            item("微信", Annotation::default()),
+            url,
+            item("DaVinci Resolve", Annotation::default()),
+        ];
+        for q in [
+            "",
+            "ps",
+            "wx",
+            "cq",
+            "chongqing",
+            "weixin",
+            "github.com",
+            "SIMIELY",
+            "ChongQing",
+            "alpha",
+            "kw-beta",
+            "设计",
+            "不存在的词",
+        ] {
+            let expected = reference_search(&items, q);
+            let actual: Vec<(String, u32)> = search(&items, q)
+                .into_iter()
+                .map(|s| (s.item.fact.id.0.clone(), s.score))
+                .collect();
+            assert_eq!(actual, expected, "query {q:?} should match reference scoring");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_search_index_synthetic() {
+        let mut items = Vec::with_capacity(757);
+        for i in 0..210 {
+            let mut it = item(
+                &["Photoshop", "微信", "DaVinci Resolve", "小丸工具箱", "Adobe After Effects 2026", "重庆"][i % 6],
+                Annotation::default(),
+            );
+            it.fact.id = ItemId::new("shortcut", &format!("shortcut-{i}"));
+            it.fact.target = format!("C:\\Program Files\\App{i}\\app.exe");
+            items.push(it);
+        }
+        for i in 0..541 {
+            items.push(Item {
+                fact: Fact {
+                    id: ItemId::new("url", &format!("url-{i}")),
+                    kind: EntryKind::Url,
+                    name: format!("书签 {i} 中文标题"),
+                    target: format!("https://example{i}.com/path/{i}"),
+                    source: "url".to_string(),
+                    keywords: vec!["code".to_string(), "工具".to_string()],
+                },
+                annotation: Default::default(),
+            });
+        }
+        let t = std::time::Instant::now();
+        let idx = SearchIndex::build(&items);
+        let build = t.elapsed();
+        let queries = ["ps", "wx", "github", "cq", "weixin", "example3", "工具", "设计"];
+        let t = std::time::Instant::now();
+        let mut total_hits = 0usize;
+        for _ in 0..1000 {
+            for q in queries {
+                total_hits += idx.search(&items, q).len();
+            }
+        }
+        let elapsed = t.elapsed();
+        let per_query = elapsed / 1000 / queries.len() as u32;
+        eprintln!("bench: build={build:?} per_query={per_query:?} total_hits={total_hits}");
     }
 }

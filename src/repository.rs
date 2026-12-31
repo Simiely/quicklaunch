@@ -123,6 +123,9 @@ impl AppState {
             .retain(|it| it.fact.source != "shortcut" || keep.contains(&it.fact.id));
         let mut changed = self.catalog.items.len() != before;
         changed |= self.catalog.upsert_facts(facts);
+        if changed {
+            self.catalog.invalidate_search_index();
+        }
         changed
     }
 
@@ -243,6 +246,7 @@ impl AppState {
         }
         rebuilt.extend(iter);
         self.catalog.items = rebuilt;
+        self.catalog.invalidate_search_index();
         true
     }
 }

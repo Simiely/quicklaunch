@@ -2,13 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::core::item::{Annotation, Fact, Item, ItemId};
-use crate::core::query::{search, ScoredItem};
+use crate::core::query::{ScoredItem, SearchIndex};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub items: Vec<Item>,
+    /// 派生检索索引：不序列化、不写回 state.json；条目变化时置空，下次查询按需重建。
+    #[serde(skip)]
+    search_index: Mutex<Option<Arc<SearchIndex>>>,
 }
 
 // 注：Serialize / Deserialize 由本文件顶部引入的 serde trait 提供。
@@ -18,7 +22,7 @@ impl Catalog {
     /// 注入一条事实；若条目已存在，保留原有注解（事实更新不覆盖用户编辑）。
     /// 返回是否实际新增或修改了条目。
     pub fn upsert_fact(&mut self, fact: Fact) -> bool {
-        match self.items.iter_mut().find(|i| i.fact.id == fact.id) {
+        let changed = match self.items.iter_mut().find(|i| i.fact.id == fact.id) {
             Some(existing) => {
                 if existing.fact == fact {
                     false
@@ -34,7 +38,11 @@ impl Catalog {
                 });
                 true
             }
+        };
+        if changed {
+            self.invalidate_search_index();
         }
+        changed
     }
 
     /// 批量注入事实：先建一次 ID→下标索引，避免逐条线性查找导致 O(n×m)。
@@ -67,6 +75,9 @@ impl Catalog {
                 changed = true;
             }
         }
+        if changed {
+            self.invalidate_search_index();
+        }
         changed
     }
 
@@ -80,6 +91,7 @@ impl Catalog {
         match self.items.iter_mut().find(|i| &i.fact.id == id) {
             Some(existing) => {
                 existing.annotation = annotation;
+                self.invalidate_search_index();
                 true
             }
             None => false,
@@ -91,9 +103,48 @@ impl Catalog {
         self.items.iter().find(|i| &i.fact.id == id)
     }
 
-    /// 查询入口：委托给核心查询管道。
+    /// 丢弃预计算的检索索引；下次 `search` 会按当前条目重建。
+    /// 任何可能改变展示名、标签、备注、关键词、网址目标或条目顺序的修改都必须调用。
+    pub fn invalidate_search_index(&self) {
+        let mut guard = self
+            .search_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    /// 预热检索索引（加载/保存后调用可以避免第一次按键触发重建）。
+    pub fn warm_search_index(&self) {
+        let _ = self.current_search_index();
+    }
+
+    fn current_search_index(&self) -> Arc<SearchIndex> {
+        {
+            let guard = self
+                .search_index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(index) = guard.as_ref() {
+                return Arc::clone(index);
+            }
+        }
+        let built = Arc::new(SearchIndex::build(&self.items));
+        let mut guard = self
+            .search_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(index) => Arc::clone(index),
+            None => {
+                *guard = Some(Arc::clone(&built));
+                built
+            }
+        }
+    }
+
+    /// 查询入口：复用预计算索引，键击时不再逐条重算拼音/缩写。
     pub fn search(&self, query: &str) -> Vec<ScoredItem> {
-        search(&self.items, query)
+        self.current_search_index().search(&self.items, query)
     }
 
     pub fn len(&self) -> usize {
@@ -106,7 +157,7 @@ impl Catalog {
 
     /// 新增或覆盖一条条目；返回 true 表示已存在（注解一并覆盖）。
     pub fn add_item(&mut self, fact: Fact, annotation: Annotation) -> bool {
-        match self.items.iter_mut().find(|i| i.fact.id == fact.id) {
+        let existed = match self.items.iter_mut().find(|i| i.fact.id == fact.id) {
             Some(existing) => {
                 existing.fact = fact;
                 existing.annotation = annotation;
@@ -116,14 +167,20 @@ impl Catalog {
                 self.items.push(Item { fact, annotation });
                 false
             }
-        }
+        };
+        self.invalidate_search_index();
+        existed
     }
 
     /// 彻底删除条目；返回是否删除成功。
     pub fn delete(&mut self, id: &ItemId) -> bool {
         let before = self.items.len();
         self.items.retain(|i| &i.fact.id != id);
-        self.items.len() != before
+        let changed = self.items.len() != before;
+        if changed {
+            self.invalidate_search_index();
+        }
+        changed
     }
 
     /// 按来源 / 标签 / 分组过滤；`include_hidden` 为 false 时排除隐藏条目。
@@ -302,5 +359,38 @@ mod tests {
         assert_eq!(catalog.annotation(&id).unwrap().display_name, Some("记事本".to_string()));
         assert_eq!(catalog.get(&ItemId::new("shortcut", "calc")).unwrap().fact.target, target);
         assert!(!catalog.upsert_facts(Vec::new()));
+    }
+
+    #[test]
+    fn search_index_cache_is_invalidated_on_annotation_and_item_changes() {
+        let mut catalog = Catalog::default();
+        let fact = sample_fact();
+        let id = fact.id.clone();
+        catalog.add_item(fact, Annotation::default());
+        assert!(catalog.search("记事本").is_empty());
+        assert!(catalog.search("notepad").len() == 1);
+
+        assert!(catalog.set_annotation(
+            &id,
+            Annotation {
+                display_name: Some("记事本".to_string()),
+                tags: vec!["办公".to_string()],
+                note: Some("随手记".to_string()),
+                ..Default::default()
+            },
+        ));
+        assert!(catalog.search("记事本").iter().any(|s| s.item.fact.id == id));
+        assert!(catalog.search("办公").iter().any(|s| s.item.fact.id == id));
+        assert!(catalog.search("随手记").iter().any(|s| s.item.fact.id == id));
+
+        let mut added = sample_fact();
+        added.id = ItemId::new("shortcut", "calc");
+        added.name = "Calculator".to_string();
+        added.target = "C:\\Windows\\calc.exe".to_string();
+        catalog.add_item(added.clone(), Annotation::default());
+        assert!(catalog.search("calc").iter().any(|s| s.item.fact.id == added.id));
+
+        assert!(catalog.delete(&added.id));
+        assert!(catalog.search("calc").is_empty());
     }
 }

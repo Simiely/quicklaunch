@@ -772,6 +772,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     item.annotation.pinned = old_ann.pinned;
                     item.annotation.hidden = old_ann.hidden;
                     item.annotation.sort_order = old_ann.sort_order;
+                    state.catalog.invalidate_search_index();
                 }
             }
             Ok(json!({
@@ -833,6 +834,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 }
                 let changes = annotation_changes(&before, &item.annotation);
                 let snapshot = item.clone();
+                state.catalog.invalidate_search_index();
                 Ok((changes, snapshot))
             })?;
             let preview = write_preview(&snapshot, &changes)?;
@@ -853,6 +855,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             if !item.annotation.tags.contains(&tag) {
                 item.annotation.tags.push(tag);
             }
+            state.catalog.invalidate_search_index();
             Ok(json!({ "updated": true }))
         }),
         "remove_tag" => repo().update(|state| {
@@ -860,6 +863,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let tag = arg_string(args, "tag").ok_or("缺少 tag")?;
             let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.tags.retain(|t| t != &tag);
+            state.catalog.invalidate_search_index();
             Ok(json!({ "updated": true }))
         }),
         "set_group" => repo().update(|state| {
@@ -867,30 +871,35 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let group = arg_string(args, "group").unwrap_or_default();
             let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.group = if group.is_empty() { None } else { Some(group) };
+            state.catalog.invalidate_search_index();
             Ok(json!({ "updated": true }))
         }),
         "pin_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.pinned = true;
+            state.catalog.invalidate_search_index();
             Ok(json!({ "pinned": true }))
         }),
         "unpin_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.pinned = false;
+            state.catalog.invalidate_search_index();
             Ok(json!({ "pinned": false }))
         }),
         "hide_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.hidden = true;
+            state.catalog.invalidate_search_index();
             Ok(json!({ "hidden": true }))
         }),
         "show_item" => repo().update(|state| {
             let id = arg_string(args, "id").ok_or("缺少 id")?;
             let item = find_mut(&mut state.catalog, &id).ok_or("条目不存在")?;
             item.annotation.hidden = false;
+            state.catalog.invalidate_search_index();
             Ok(json!({ "hidden": false }))
         }),
         "import_items" => repo().update(|state| {
