@@ -43,13 +43,13 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWM_BB_ENABLE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
+    BeginPaint, BitBlt, AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
     GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, BLENDFUNCTION, RGBQUAD, AC_SRC_ALPHA, AC_SRC_OVER,
     GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, TEXTMETRICW, InvalidateRect, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx, RoundRect, ScreenToClient, StretchBlt, SRCCOPY,
     ValidateRect, SetWindowRgn,
     IntersectClipRect, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetViewportOrgEx, UpdateWindow,
     SetBkColor, PtInRegion, PS_SOLID,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_TOP, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
@@ -298,6 +298,13 @@ struct FrameSurface {
     bits: *mut std::ffi::c_void,
     w: i32,
     h: i32,
+    /// 超采样降采样后的实际窗口尺寸输出面（按窗口尺寸复用）。
+    out_dc: HDC,
+    out_bmp: *mut std::ffi::c_void,
+    out_old_bmp: *mut std::ffi::c_void,
+    out_bits: *mut std::ffi::c_void,
+    out_w: i32,
+    out_h: i32,
 }
 
 impl FrameSurface {
@@ -309,35 +316,30 @@ impl FrameSurface {
             bits: ptr::null_mut(),
             w: 0,
             h: 0,
+            out_dc: ptr::null_mut(),
+            out_bmp: ptr::null_mut(),
+            out_old_bmp: ptr::null_mut(),
+            out_bits: ptr::null_mut(),
+            out_w: 0,
+            out_h: 0,
         }
     }
 }
 
 static mut FRAME_MAIN: FrameSurface = FrameSurface::new();
 static mut FRAME_EDIT: FrameSurface = FrameSurface::new();
+static mut FRAME_SETTINGS: FrameSurface = FrameSurface::new();
+static mut FRAME_POPUP: FrameSurface = FrameSurface::new();
+static mut FRAME_PLACEHOLDER: FrameSurface = FrameSurface::new();
 /// 当前正在合成的离屏面；为空时 helper 走旧的直接写入目标 DC 路径。
 static mut FRAME_CURRENT: *mut FrameSurface = ptr::null_mut();
-/// 当前窗口 DC（BeginBufferedPaint 用其创建临时 32 位缓冲，不直接向其提交）。
+/// 当前离屏面 DC：BeginBufferedPaint 以它为目标创建同坐标系的临时 32 位缓冲。
 static mut FRAME_TARGET_HDC: HDC = ptr::null_mut();
 
-unsafe fn frame_surface_ensure(surface: &mut FrameSurface, w: i32, h: i32) -> bool {
-    if w <= 0 || h <= 0 {
-        return false;
-    }
-    if !surface.dc.is_null() && surface.w == w && surface.h == h && !surface.bmp.is_null() {
-        return true;
-    }
-    if surface.dc.is_null() {
-        surface.dc = CreateCompatibleDC(ptr::null_mut());
-        if surface.dc.is_null() {
-            return false;
-        }
-    }
-    if !surface.bmp.is_null() {
-        SelectObject(surface.dc, surface.old_bmp);
-        DeleteObject(surface.bmp);
-        surface.bmp = ptr::null_mut();
-        surface.bits = ptr::null_mut();
+unsafe fn dib_create(w: i32, h: i32) -> (HDC, *mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) {
+    let dc = CreateCompatibleDC(ptr::null_mut());
+    if dc.is_null() {
+        return (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
     }
     let mut bi: BITMAPINFO = zeroed();
     bi.bmiHeader = BITMAPINFOHEADER {
@@ -354,36 +356,97 @@ unsafe fn frame_surface_ensure(surface: &mut FrameSurface, w: i32, h: i32) -> bo
         biClrImportant: 0,
     };
     let mut bits: *mut std::ffi::c_void = ptr::null_mut();
-    let bmp = CreateDIBSection(
-        surface.dc,
-        &bi,
-        DIB_RGB_COLORS,
-        &mut bits,
-        ptr::null_mut(),
-        0,
-    );
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
     if bmp.is_null() || bits.is_null() {
         if !bmp.is_null() {
             DeleteObject(bmp);
         }
+        DeleteDC(dc);
+        return (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    }
+    let old_bmp = SelectObject(dc, bmp);
+    (dc, bmp, old_bmp, bits)
+}
+
+unsafe fn dib_release(dc: &mut HDC, bmp: &mut *mut std::ffi::c_void, old_bmp: &mut *mut std::ffi::c_void, bits: &mut *mut std::ffi::c_void) {
+    if !dc.is_null() {
+        if !bmp.is_null() {
+            SelectObject(*dc, *old_bmp);
+            DeleteObject(*bmp);
+        }
+        DeleteDC(*dc);
+    }
+    *dc = ptr::null_mut();
+    *bmp = ptr::null_mut();
+    *old_bmp = ptr::null_mut();
+    *bits = ptr::null_mut();
+}
+
+unsafe fn frame_surface_ensure(surface: &mut FrameSurface, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
         return false;
     }
-    surface.old_bmp = SelectObject(surface.dc, bmp);
+    if !surface.dc.is_null() && surface.w == w && surface.h == h && !surface.bmp.is_null() {
+        return true;
+    }
+    dib_release(
+        &mut surface.dc,
+        &mut surface.bmp,
+        &mut surface.old_bmp,
+        &mut surface.bits,
+    );
+    let (dc, bmp, old_bmp, bits) = dib_create(w, h);
+    if dc.is_null() {
+        return false;
+    }
+    surface.dc = dc;
     surface.bmp = bmp;
+    surface.old_bmp = old_bmp;
     surface.bits = bits;
     surface.w = w;
     surface.h = h;
     true
 }
 
-unsafe fn frame_surface_release(surface: &mut FrameSurface) {
-    if !surface.dc.is_null() {
-        if !surface.bmp.is_null() {
-            SelectObject(surface.dc, surface.old_bmp);
-            DeleteObject(surface.bmp);
-        }
-        DeleteDC(surface.dc);
+unsafe fn frame_out_ensure(surface: &mut FrameSurface, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
     }
+    if !surface.out_dc.is_null() && surface.out_w == w && surface.out_h == h && !surface.out_bmp.is_null() {
+        return true;
+    }
+    dib_release(
+        &mut surface.out_dc,
+        &mut surface.out_bmp,
+        &mut surface.out_old_bmp,
+        &mut surface.out_bits,
+    );
+    let (dc, bmp, old_bmp, bits) = dib_create(w, h);
+    if dc.is_null() {
+        return false;
+    }
+    surface.out_dc = dc;
+    surface.out_bmp = bmp;
+    surface.out_old_bmp = old_bmp;
+    surface.out_bits = bits;
+    surface.out_w = w;
+    surface.out_h = h;
+    true
+}
+
+unsafe fn frame_surface_release(surface: &mut FrameSurface) {
+    dib_release(
+        &mut surface.dc,
+        &mut surface.bmp,
+        &mut surface.old_bmp,
+        &mut surface.bits,
+    );
+    dib_release(
+        &mut surface.out_dc,
+        &mut surface.out_bmp,
+        &mut surface.out_old_bmp,
+        &mut surface.out_bits,
+    );
     *surface = FrameSurface::new();
 }
 
@@ -394,7 +457,7 @@ struct FrameScope {
 }
 
 impl FrameScope {
-    unsafe fn enter(surface: *mut FrameSurface, window_hdc: HDC, w: i32, h: i32) -> Option<(Self, HDC)> {
+    unsafe fn enter(surface: *mut FrameSurface, _window_hdc: HDC, w: i32, h: i32) -> Option<(Self, HDC)> {
         if !frame_surface_ensure(&mut *surface, w, h) {
             return None;
         }
@@ -403,7 +466,7 @@ impl FrameScope {
             prev_target: FRAME_TARGET_HDC,
         };
         FRAME_CURRENT = surface;
-        FRAME_TARGET_HDC = window_hdc;
+        FRAME_TARGET_HDC = (*surface).dc;
         Some((scope, (*surface).dc))
     }
 }
@@ -489,6 +552,192 @@ unsafe fn frame_commit(surface: *mut FrameSurface, window_hdc: HDC, dirty: &RECT
         dirty.top,
         SRCCOPY,
     );
+}
+
+#[inline]
+fn premul_pack(b: u32, g: u32, r: u32, a: u32) -> u32 {
+    (b.min(255) << 0) | (g.min(255) << 8) | (r.min(255) << 16) | (a.min(255) << 24)
+}
+
+/// 把超采样离屏面按面积平均缩小并提交到窗口 DC。
+/// `preserve_alpha=true` 时按预乘 ARGB 合成（旧版亚克力逐像素透明主窗），
+/// 否则按不透明 BGR 输出（普通深色窗、设置页、弹出菜单）。
+unsafe fn frame_commit_scaled(
+    surface: *mut FrameSurface,
+    window_hdc: HDC,
+    dirty: &RECT,
+    actual_w: i32,
+    actual_h: i32,
+    preserve_alpha: bool,
+) {
+    frame_commit_scaled_ex(surface, window_hdc, dirty, actual_w, actual_h, preserve_alpha, false);
+}
+
+/// `alpha_blend=true` 时把缩小后的预乘 ARGB 结果用 AlphaBlend 叠到目标 DC 现有像素上
+/// （用于占位提示这类透明子窗口，不能覆盖下层编辑框背景与光标）。
+unsafe fn frame_commit_scaled_ex(
+    surface: *mut FrameSurface,
+    window_hdc: HDC,
+    dirty: &RECT,
+    actual_w: i32,
+    actual_h: i32,
+    preserve_alpha: bool,
+    alpha_blend: bool,
+) {
+    if surface.is_null() || (*surface).dc.is_null() || dirty.right <= dirty.left || dirty.bottom <= dirty.top {
+        return;
+    }
+    let sw = (*surface).w;
+    let sh = (*surface).h;
+    if sw <= 0 || sh <= 0 || actual_w <= 0 || actual_h <= 0 {
+        return;
+    }
+    let dr = RECT {
+        left: dirty.left.clamp(0, actual_w),
+        top: dirty.top.clamp(0, actual_h),
+        right: dirty.right.clamp(0, actual_w),
+        bottom: dirty.bottom.clamp(0, actual_h),
+    };
+    if dr.right <= dr.left || dr.bottom <= dr.top {
+        return;
+    }
+    // 未超采样（200% 以上 DPI）时直接提交，避免无意义的拷贝。
+    if sw == actual_w && sh == actual_h {
+        if !alpha_blend {
+            frame_commit(surface, window_hdc, &dr);
+            return;
+        }
+        let bf = blend_function_alpha();
+        AlphaBlend(
+            window_hdc,
+            dr.left,
+            dr.top,
+            dr.right - dr.left,
+            dr.bottom - dr.top,
+            (*surface).dc,
+            dr.left,
+            dr.top,
+            dr.right - dr.left,
+            dr.bottom - dr.top,
+            bf,
+        );
+        return;
+    }
+    if !frame_out_ensure(&mut *surface, actual_w, actual_h) {
+        return;
+    }
+    let src = (*surface).bits as *const u32;
+    let dst = (*surface).out_bits as *mut u32;
+    if src.is_null() || dst.is_null() {
+        return;
+    }
+    if sw == actual_w * 2 && sh == actual_h * 2 {
+        // 100% 缩放（96dpi）走 2x2 精确盒式平均：无浮点、每像素取四个样本。
+        for y in dr.top..dr.bottom {
+            let sy = (y * 2) as usize;
+            let drow = dst.add(y as usize * actual_w as usize);
+            for x in dr.left..dr.right {
+                let sx = (x * 2) as usize;
+                let p0 = *src.add(sy * sw as usize + sx);
+                let p1 = *src.add(sy * sw as usize + sx + 1);
+                let p2 = *src.add((sy + 1) * sw as usize + sx);
+                let p3 = *src.add((sy + 1) * sw as usize + sx + 1);
+                let b = (p0 & 0xff) + (p1 & 0xff) + (p2 & 0xff) + (p3 & 0xff);
+                let g = ((p0 >> 8) & 0xff) + ((p1 >> 8) & 0xff) + ((p2 >> 8) & 0xff) + ((p3 >> 8) & 0xff);
+                let r = ((p0 >> 16) & 0xff) + ((p1 >> 16) & 0xff) + ((p2 >> 16) & 0xff) + ((p3 >> 16) & 0xff);
+                let a = if preserve_alpha {
+                    ((p0 >> 24) & 0xff) + ((p1 >> 24) & 0xff) + ((p2 >> 24) & 0xff) + ((p3 >> 24) & 0xff)
+                } else {
+                    4 * 255
+                };
+                *drow.add(x as usize) = premul_pack((b + 2) / 4, (g + 2) / 4, (r + 2) / 4, (a + 2) / 4);
+            }
+        }
+    } else {
+        // 非 100% 缩放（如 125%/150%）：对脏矩形内每个输出像素直接做面积加权平均。
+        // 不分配整帧临时缓冲，只处理脏区域；光标闪烁这类小脏矩形几乎零开销。
+        let sx = sw as f32 / actual_w as f32;
+        let sy = sh as f32 / actual_h as f32;
+        for y in dr.top as usize..dr.bottom as usize {
+            let fy0 = y as f32 * sy;
+            let fy1 = (y + 1) as f32 * sy;
+            let iy0 = fy0.floor() as i32;
+            let iy1 = (fy1.ceil() as i32).min(sh);
+            let drow = dst.add(y * actual_w as usize);
+            for x in dr.left as usize..dr.right as usize {
+                let fx0 = x as f32 * sx;
+                let fx1 = (x + 1) as f32 * sx;
+                let ix0 = fx0.floor() as i32;
+                let ix1 = (fx1.ceil() as i32).min(sw);
+                let mut b = 0.0f32;
+                let mut g = 0.0f32;
+                let mut r = 0.0f32;
+                let mut a = 0.0f32;
+                let mut total = 0.0f32;
+                for iy in iy0..iy1 {
+                    let wy = fy1.min((iy + 1) as f32) - fy0.max(iy as f32);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let row = src.add(iy as usize * sw as usize);
+                    for ix in ix0..ix1 {
+                        let wx = fx1.min((ix + 1) as f32) - fx0.max(ix as f32);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        let p = *row.add(ix as usize);
+                        b += (p & 0xff) as f32 * w;
+                        g += ((p >> 8) & 0xff) as f32 * w;
+                        r += ((p >> 16) & 0xff) as f32 * w;
+                        if preserve_alpha {
+                            a += ((p >> 24) & 0xff) as f32 * w;
+                        }
+                        total += w;
+                    }
+                }
+                if total > 0.0 {
+                    let inv = 1.0 / total;
+                    *drow.add(x) = premul_pack(
+                        (b * inv + 0.5) as u32,
+                        (g * inv + 0.5) as u32,
+                        (r * inv + 0.5) as u32,
+                        if preserve_alpha { (a * inv + 0.5) as u32 } else { 255 },
+                    );
+                } else {
+                    *drow.add(x) = if preserve_alpha { 0 } else { 0xff00_0000 };
+                }
+            }
+        }
+    }
+    if alpha_blend {
+        let bf = blend_function_alpha();
+        AlphaBlend(
+            window_hdc,
+            dr.left,
+            dr.top,
+            dr.right - dr.left,
+            dr.bottom - dr.top,
+            (*surface).out_dc,
+            dr.left,
+            dr.top,
+            dr.right - dr.left,
+            dr.bottom - dr.top,
+            bf,
+        );
+    } else {
+        BitBlt(
+            window_hdc,
+            dr.left,
+            dr.top,
+            dr.right - dr.left,
+            dr.bottom - dr.top,
+            (*surface).out_dc,
+            dr.left,
+            dr.top,
+            SRCCOPY,
+        );
+    }
 }
 
 const CARET_BLINK_FALLBACK_MS: u32 = 530;
@@ -583,6 +832,46 @@ static mut FONT_TITLE: isize = 0;
 static mut FONT_LIST: isize = 0;
 static mut FONT_PANEL: isize = 0;
 static mut FONT_HINT: isize = 0;
+/// 超采样画布使用的字体（至少 2x 逻辑分辨率）；绘制期间临时替换 FONT_*。
+static mut FONT_PAINT_SEARCH: isize = 0;
+static mut FONT_PAINT_TITLE: isize = 0;
+static mut FONT_PAINT_LIST: isize = 0;
+static mut FONT_PAINT_PANEL: isize = 0;
+static mut FONT_PAINT_HINT: isize = 0;
+
+/// 进入自定义绘制前切换到超采样字体，离开自动恢复原生控件使用的基础字体。
+struct PaintFontScope {
+    prev: [isize; 5],
+}
+
+impl PaintFontScope {
+    unsafe fn enter() -> Self {
+        let scope = Self {
+            prev: [FONT_SEARCH, FONT_TITLE, FONT_LIST, FONT_PANEL, FONT_HINT],
+        };
+        if FONT_PAINT_SEARCH != 0 {
+            FONT_SEARCH = FONT_PAINT_SEARCH;
+            FONT_TITLE = FONT_PAINT_TITLE;
+            FONT_LIST = FONT_PAINT_LIST;
+            FONT_PANEL = FONT_PAINT_PANEL;
+            FONT_HINT = FONT_PAINT_HINT;
+        }
+        scope
+    }
+}
+
+impl Drop for PaintFontScope {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            FONT_SEARCH = self.prev[0];
+            FONT_TITLE = self.prev[1];
+            FONT_LIST = self.prev[2];
+            FONT_PANEL = self.prev[3];
+            FONT_HINT = self.prev[4];
+        }
+    }
+}
 
 /// 最近一次唤出时刻：抑制刚显示瞬间误触的 WA_INACTIVE 自动隐藏。
 static mut SHOWN_AT: Option<Instant> = None;
@@ -733,7 +1022,20 @@ struct UiFonts {
 
 impl UiFonts {
     unsafe fn create(dpi: u32) -> Self {
-        let (search, title, list, panel, hint) = create_fonts(dpi);
+        let (search, title, list, panel, hint) = create_fonts(dpi, dpi);
+        Self {
+            search: OwnedFont::from_raw(search),
+            title: OwnedFont::from_raw(title),
+            list: OwnedFont::from_raw(list),
+            panel: OwnedFont::from_raw(panel),
+            hint: OwnedFont::from_raw(hint),
+        }
+    }
+
+    /// 绘制字体按 `render_dpi` 创建，但字号先按系统真实 DPI 取整，再等比放大到超采样画布，
+    /// 确保缩回真实窗口像素后字号与原设计一致。
+    unsafe fn create_paint(actual_dpi: u32, render_dpi: u32) -> Self {
+        let (search, title, list, panel, hint) = create_fonts(actual_dpi, render_dpi);
         Self {
             search: OwnedFont::from_raw(search),
             title: OwnedFont::from_raw(title),
@@ -750,6 +1052,16 @@ impl UiFonts {
             FONT_LIST = self.list.raw();
             FONT_PANEL = self.panel.raw();
             FONT_HINT = self.hint.raw();
+        }
+    }
+
+    fn sync_paint_globals(&self) {
+        unsafe {
+            FONT_PAINT_SEARCH = self.search.raw();
+            FONT_PAINT_TITLE = self.title.raw();
+            FONT_PAINT_LIST = self.list.raw();
+            FONT_PAINT_PANEL = self.panel.raw();
+            FONT_PAINT_HINT = self.hint.raw();
         }
     }
 }
@@ -780,12 +1092,17 @@ pub(crate) struct UiTheme {
     pen_selected_border: OwnedPen,
     pen_accent: OwnedPen,
     fonts: UiFonts,
+    paint_fonts: UiFonts,
 }
 
 impl UiTheme {
     pub(crate) unsafe fn new(dpi: u32) -> Self {
         let brush = |color: u32| OwnedBrush::from_raw(CreateSolidBrush(color) as isize);
-        let pen = |width: i32, color: u32| {
+        let rdpi = render_dpi_for(dpi);
+        // 自定义绘制在超采样画布上进行：画笔宽度按逻辑像素 × 超采样倍率创建，
+        // 缩回真实窗口后就是随系统 DPI 缩放的 1 逻辑像素描边（100% 下约 1px）。
+        let pen = |width_logical: f32, color: u32| {
+            let width = px(rdpi, width_logical).max(1);
             OwnedPen::from_raw(CreatePen(PS_SOLID, width, color) as isize)
         };
         let theme = Self {
@@ -806,12 +1123,13 @@ impl UiTheme {
             brush_chip: brush(COLOR_CHIP),
             brush_lock_bg: brush(COLOR_LOCK_BG),
             brush_knob: brush(COLOR_TEXT),
-            pen_divider: pen(1, COLOR_DIVIDER),
-            pen_icon: pen(2, COLOR_TEXT3),
-            pen_card_border: pen(1, COLOR_CARD_BORDER),
-            pen_selected_border: pen(1, COLOR_SELECTED_BORDER),
-            pen_accent: pen(1, COLOR_ACCENT),
+            pen_divider: pen(1.0, COLOR_DIVIDER),
+            pen_icon: pen(2.0, COLOR_TEXT3),
+            pen_card_border: pen(1.0, COLOR_CARD_BORDER),
+            pen_selected_border: pen(1.0, COLOR_SELECTED_BORDER),
+            pen_accent: pen(1.0, COLOR_ACCENT),
             fonts: UiFonts::create(dpi),
+            paint_fonts: UiFonts::create_paint(dpi, rdpi),
         };
         theme.sync_globals();
         theme
@@ -843,13 +1161,19 @@ impl UiTheme {
             PEN_ACCENT = self.pen_accent.raw();
         }
         self.fonts.sync_globals();
+        self.paint_fonts.sync_paint_globals();
     }
 
     /// 先创建新字体并同步到全局句柄，返回的旧字体由调用方在控件切换新字体后 Drop。
-    unsafe fn rebuild_fonts(&mut self, dpi: u32) -> UiFonts {
+    unsafe fn rebuild_fonts(&mut self, dpi: u32) -> (UiFonts, UiFonts) {
+        let old_paint = std::mem::replace(
+            &mut self.paint_fonts,
+            UiFonts::create_paint(dpi, render_dpi_for(dpi)),
+        );
         let old = std::mem::replace(&mut self.fonts, UiFonts::create(dpi));
         self.fonts.sync_globals();
-        old
+        self.paint_fonts.sync_paint_globals();
+        (old, old_paint)
     }
 }
 
@@ -883,6 +1207,11 @@ impl Drop for UiTheme {
             FONT_LIST = 0;
             FONT_PANEL = 0;
             FONT_HINT = 0;
+            FONT_PAINT_SEARCH = 0;
+            FONT_PAINT_TITLE = 0;
+            FONT_PAINT_LIST = 0;
+            FONT_PAINT_PANEL = 0;
+            FONT_PAINT_HINT = 0;
         }
     }
 }
@@ -975,6 +1304,44 @@ fn dpi_scale(dpi: u32) -> f32 {
 
 fn px(dpi: u32, logical: f32) -> i32 {
     (logical * dpi_scale(dpi)).round() as i32
+}
+
+/// 离屏绘制使用的最小逻辑分辨率（96dpi 的 2 倍）。
+/// 窗口仍按系统 DPI 的真实像素尺寸显示；自定义绘制先在至少 2 倍逻辑分辨率画布上
+/// 画完后，再按面积平均缩回窗口像素。这样 GDI 无抗锯齿的圆角/圆/线条会被平滑，
+/// 100% 缩放下相当于 2x2 超采样，高 DPI 下则始终按不低于 2x 逻辑栅格生成后缩放。
+const RENDER_BASE_DPI: u32 = 192;
+
+#[inline]
+fn render_dpi_for(dpi: u32) -> u32 {
+    dpi.max(RENDER_BASE_DPI)
+}
+
+/// 把窗口真实像素尺寸换算成离屏画布尺寸（至少 2x 逻辑面积）。
+#[inline]
+fn render_dim(actual: i32, actual_dpi: u32, render_dpi: u32) -> i32 {
+    if actual <= 0 || actual_dpi == 0 || render_dpi == actual_dpi {
+        return actual.max(0);
+    }
+    (((actual as i64 * render_dpi as i64) + (actual_dpi as i64) / 2) / actual_dpi as i64).max(1) as i32
+}
+
+#[inline]
+fn scale_coord(v: i32, from_total: i32, to_total: i32) -> i32 {
+    if from_total <= 0 || to_total <= from_total {
+        return v;
+    }
+    (((v as i64 * to_total as i64) + (from_total as i64) / 2) / from_total as i64) as i32
+}
+
+#[inline]
+fn scale_rect_to(src: RECT, from_w: i32, from_h: i32, to_w: i32, to_h: i32) -> RECT {
+    RECT {
+        left: scale_coord(src.left, from_w, to_w),
+        top: scale_coord(src.top, from_h, to_h),
+        right: scale_coord(src.right, from_w, to_w),
+        bottom: scale_coord(src.bottom, from_h, to_h),
+    }
 }
 
 /// 主窗口统一几何模型：一次计算得到顶栏、搜索框、模式切换、列表/标题栏、预览卡片、
@@ -2499,49 +2866,112 @@ unsafe fn paint_popup_menu(hwnd: HWND, rt: &PopupMenuRuntime) {
     }
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
+    let cw = rc.right;
+    let ch = rc.bottom;
     let dpi = rt.dpi;
-    FillRect(hdc, &rc, BRUSH_CARD as HBRUSH);
-    ui_stroke_round(hdc, rc, px(dpi, 10.0), BRUSH_CARD, PEN_CARD_BORDER);
-    for (i, item) in rt.items.iter().enumerate() {
-        let row = rt.rows[i];
-        if item.separator {
-            let cy = (row.top + row.bottom) / 2;
-            let line = RECT {
-                left: row.left + px(dpi, 12.0),
-                top: cy,
-                right: row.right - px(dpi, 12.0),
-                bottom: cy + 1,
-            };
-            FillRect(hdc, &line, BRUSH_DIVIDER as HBRUSH);
-            continue;
+    let rdpi = render_dpi_for(dpi);
+    let rw = render_dim(cw, dpi, rdpi);
+    let rh = render_dim(ch, dpi, rdpi);
+    let popup_frame = ptr::addr_of_mut!(FRAME_POPUP);
+    if let Some((frame_scope, frame_dc)) = FrameScope::enter(popup_frame, hdc, rw, rh) {
+        let rrc = RECT { left: 0, top: 0, right: rw, bottom: rh };
+        FillRect(frame_dc, &rrc, BRUSH_CARD as HBRUSH);
+        {
+            let _font_scope = PaintFontScope::enter();
+            ui_stroke_round(frame_dc, rrc, px(rdpi, 10.0), BRUSH_CARD, PEN_CARD_BORDER);
+            for (i, item) in rt.items.iter().enumerate() {
+                let row = scale_rect_to(rt.rows[i], cw, ch, rw, rh);
+                if item.separator {
+                    let cy = (row.top + row.bottom) / 2;
+                    let line = RECT {
+                        left: row.left + px(rdpi, 12.0),
+                        top: cy,
+                        right: row.right - px(rdpi, 12.0),
+                        bottom: cy + px(rdpi, 1.0).max(1),
+                    };
+                    FillRect(frame_dc, &line, BRUSH_DIVIDER as HBRUSH);
+                    continue;
+                }
+                if rt.selected == i as i32 {
+                    ui_stroke_round(frame_dc, row, px(rdpi, 8.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
+                }
+                let mut tr = row;
+                tr.left += px(rdpi, 28.0);
+                tr.right -= px(rdpi, 12.0);
+                if item.checked {
+                    let mut cr = row;
+                    cr.left += px(rdpi, 8.0);
+                    cr.right = tr.left;
+                    st_text(
+                        frame_dc,
+                        FONT_HINT,
+                        COLOR_ACCENT,
+                        "✓",
+                        &mut cr,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                }
+                st_text(
+                    frame_dc,
+                    FONT_LIST,
+                    COLOR_TEXT,
+                    &item.label,
+                    &mut tr,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
         }
-        if rt.selected == i as i32 {
-            ui_stroke_round(hdc, row, px(dpi, 8.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
-        }
-        let mut tr = row;
-        tr.left += px(dpi, 28.0);
-        tr.right -= px(dpi, 12.0);
-        if item.checked {
-            let mut cr = row;
-            cr.left += px(dpi, 8.0);
-            cr.right = tr.left;
+        let dirty = if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
+            ps.rcPaint
+        } else {
+            rc
+        };
+        frame_commit_scaled(popup_frame, hdc, &dirty, cw, ch, false);
+        drop(frame_scope);
+    } else {
+        FillRect(hdc, &rc, BRUSH_CARD as HBRUSH);
+        ui_stroke_round(hdc, rc, px(dpi, 10.0), BRUSH_CARD, PEN_CARD_BORDER);
+        for (i, item) in rt.items.iter().enumerate() {
+            let row = rt.rows[i];
+            if item.separator {
+                let cy = (row.top + row.bottom) / 2;
+                let line = RECT {
+                    left: row.left + px(dpi, 12.0),
+                    top: cy,
+                    right: row.right - px(dpi, 12.0),
+                    bottom: cy + 1,
+                };
+                FillRect(hdc, &line, BRUSH_DIVIDER as HBRUSH);
+                continue;
+            }
+            if rt.selected == i as i32 {
+                ui_stroke_round(hdc, row, px(dpi, 8.0), BRUSH_SELECTED, PEN_SELECTED_BORDER);
+            }
+            let mut tr = row;
+            tr.left += px(dpi, 28.0);
+            tr.right -= px(dpi, 12.0);
+            if item.checked {
+                let mut cr = row;
+                cr.left += px(dpi, 8.0);
+                cr.right = tr.left;
+                st_text(
+                    hdc,
+                    FONT_HINT,
+                    COLOR_ACCENT,
+                    "✓",
+                    &mut cr,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
             st_text(
                 hdc,
-                FONT_HINT,
-                COLOR_ACCENT,
-                "✓",
-                &mut cr,
+                FONT_LIST,
+                COLOR_TEXT,
+                &item.label,
+                &mut tr,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
             );
         }
-        st_text(
-            hdc,
-            FONT_LIST,
-            COLOR_TEXT,
-            &item.label,
-            &mut tr,
-            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-        );
     }
     EndPaint(hwnd, &ps);
 }
@@ -2660,6 +3090,7 @@ unsafe extern "system" fn popup_menu_wnd_proc(
         }
         WM_NCDESTROY => {
             (*rt).closed = true;
+            frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_POPUP));
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2870,6 +3301,10 @@ unsafe fn hide_launcher(hwnd: HWND) {
         a.selected_index = 0;
         a.top_index = 0;
     }
+    // 隐藏时释放超采样离屏面，待机只保留轻量状态；下次唤出按需重建。
+    frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_MAIN));
+    frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_EDIT));
+    frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_PLACEHOLDER));
     trim_working_set();
     // 隐藏消息链（DefWindowProc / 输入法清理）返回后可能再触碰少量页面，60ms 后补一次空闲裁剪。
     SetTimer(hwnd, TIMER_TRIM, 60, None);
@@ -3025,8 +3460,9 @@ unsafe fn apply_dpi_change(hwnd: HWND, app: &mut App, new_dpi: u32, suggested: O
     if !app.placeholder.is_null() {
         SendMessageW(app.placeholder, WM_SETFONT, FONT_SEARCH as WPARAM, 1);
     }
-    if let Some(old) = old_fonts {
+    if let Some((old, old_paint)) = old_fonts {
         drop(old);
+        drop(old_paint);
     }
     if let Some(r) = suggested {
         SetWindowPos(
@@ -3049,12 +3485,13 @@ unsafe fn apply_dpi_change(hwnd: HWND, app: &mut App, new_dpi: u32, suggested: O
     InvalidateRect(hwnd, ptr::null(), 1);
 }
 
-/// 按 DPI 创建五套字体（搜索框 / 列表标题 / 列表正文与设置 / 预览标题 / 辅助提示）。
-unsafe fn create_fonts(dpi: u32) -> (isize, isize, isize, isize, isize) {
+/// 按实际 DPI 取整后的字号像素高度，再按 `render_dpi / actual_dpi` 放大到超采样画布。
+unsafe fn create_fonts(actual_dpi: u32, render_dpi: u32) -> (isize, isize, isize, isize, isize) {
     let family = wide("Microsoft YaHei UI");
     let mk_font = |pt: f32, weight: i32| -> isize {
-        // 字号按 pt 换算成像素高度：px = pt * dpi / 72
-        let height = -((pt * dpi as f32 / 72.0).round() as i32);
+        // 先按真实窗口 DPI 取整得到显示字号，再等比放大到超采样画布，缩回后字号不变。
+        let logical_px = ((pt * actual_dpi as f32 / 72.0).round() as i32).max(1);
+        let height = -(((logical_px as f32 * render_dpi as f32) / actual_dpi.max(1) as f32).round() as i32).max(1);
         CreateFontW(
             height,
             0,
@@ -3067,9 +3504,9 @@ unsafe fn create_fonts(dpi: u32) -> (isize, isize, isize, isize, isize) {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            // 与原版系统界面一致的 ClearType 次像素渲染；透明窗由文字合成层按 R/G/B
-            // 三个子像素覆盖率分别转成预乘颜色与 alpha，不透明区域则直接由 GDI 合成。
-            CLEARTYPE_QUALITY as u32,
+            // 超采样画布使用灰度抗锯齿：在 2x 画布上栅格化后再面积平均缩回，
+            // 既没有 ClearType 次像素彩边，又能得到比 1x 灰度更细的笔画过渡。
+            ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
             family.as_ptr(),
         ) as isize
@@ -6134,7 +6571,7 @@ unsafe fn handle_caret_blink_timer(hwnd: HWND, app: &mut App) {
 /// 背景 alpha=0；不同 Windows/DWM/显卡组合下反色结果不一定能透出（4070S 上会出现
 /// 点击后完全看不到光标）。因此隐藏系统光标，由本层写入不透明白色竖条，位置仍取原生
 /// EDIT 维护的光标坐标；是否显示由 `App.caret_blink_on` 的状态机控制。
-unsafe fn paint_edit_caret(hwnd: HWND, hdc: HDC, client: RECT) {
+unsafe fn paint_edit_caret(hwnd: HWND, hdc: HDC, client: RECT, render_dpi: u32) {
     HideCaret(hwnd);
     if GetFocus() != hwnd {
         return;
@@ -6143,10 +6580,17 @@ unsafe fn paint_edit_caret(hwnd: HWND, hdc: HDC, client: RECT) {
     if app.is_null() || !(*app).caret_blink_on {
         return;
     }
+    let mut ac: RECT = zeroed();
+    GetClientRect(hwnd, &mut ac);
+    let aw = (ac.right - ac.left).max(1);
+    let ah = (ac.bottom - ac.top).max(1);
     let mut pt: POINT = zeroed();
-    if GetCaretPos(&mut pt) == 0 {
+    if GetCaretPos(&mut pt) != 0 {
+        pt.x = scale_coord(pt.x, aw, client.right - client.left);
+        pt.y = scale_coord(pt.y, ah, client.bottom - client.top);
+    } else {
         // 兜底：原生光标暂时不可查询时，把光标放到当前文本末尾。
-        pt.x = 1;
+        pt.x = scale_coord(1, aw, client.right - client.left);
         pt.y = 0;
         let len = GetWindowTextLengthW(hwnd);
         if len > 0 {
@@ -6155,7 +6599,7 @@ unsafe fn paint_edit_caret(hwnd: HWND, hdc: HDC, client: RECT) {
             let old_font = SelectObject(hdc, FONT_SEARCH as HGDIOBJ);
             let mut sz: SIZE = zeroed();
             if n > 0 && GetTextExtentPoint32W(hdc, buf.as_ptr(), n as i32, &mut sz) != 0 {
-                pt.x = 1 + sz.cx;
+                pt.x += sz.cx;
             }
             SelectObject(hdc, old_font);
         }
@@ -6164,12 +6608,11 @@ unsafe fn paint_edit_caret(hwnd: HWND, hdc: HDC, client: RECT) {
     let mut tm: TEXTMETRICW = zeroed();
     let tm_ok = GetTextMetricsW(hdc, &mut tm);
     SelectObject(hdc, old_font);
-    let dpi = GetDpiForWindow(hwnd).max(96);
-    let caret_w = px(dpi, 1.0).max(1);
+    let caret_w = px(render_dpi, 1.0).max(1);
     let caret_h = if tm_ok != 0 && tm.tmHeight > 0 {
         tm.tmHeight
     } else {
-        px(dpi, 25.0)
+        px(render_dpi, 25.0)
     };
     let rc = RECT {
         left: pt.x.max(client.left),
@@ -6188,10 +6631,16 @@ unsafe fn paint_edit_caret(hwnd: HWND, hdc: HDC, client: RECT) {
 /// 逐像素 alpha 玻璃模式下，原生单行 EDIT 的系统绘制不含 alpha（文字会消失/变透明），
 /// 这里接管 WM_PAINT：清成透明黑，用透明文本合成画正文，选区背景按不透明图层合成。
 /// 空文本时占位提示也在同一 HDC 内绘制；系统光标改用显式 alpha 自绘，不依赖 XOR 反色。
-unsafe fn paint_edit_alpha(hwnd: HWND, hdc: HDC, dirty: RECT) {
-    FillRect(hdc, &dirty, GetStockObject(4) as HBRUSH); // BLACK_BRUSH → ARGB 0
-    let mut client: RECT = zeroed();
-    GetClientRect(hwnd, &mut client);
+unsafe fn paint_edit_alpha(
+    hwnd: HWND,
+    hdc: HDC,
+    dirty_render: RECT,
+    client: RECT,
+    actual_w: i32,
+    actual_h: i32,
+    render_dpi: u32,
+) {
+    FillRect(hdc, &dirty_render, GetStockObject(4) as HBRUSH); // BLACK_BRUSH → ARGB 0
     if client.right <= client.left || client.bottom <= client.top {
         return;
     }
@@ -6205,7 +6654,7 @@ unsafe fn paint_edit_alpha(hwnd: HWND, hdc: HDC, dirty: RECT) {
             } else {
                 "搜索应用、网址…（Tab 切到本地文件）"
             });
-            let pad_x = px((*app).dpi, 2.0);
+            let pad_x = px(render_dpi, 2.0);
             let mut rc = RECT {
                 left: pad_x.min(client.right - 1),
                 top: 0,
@@ -6225,13 +6674,13 @@ unsafe fn paint_edit_alpha(hwnd: HWND, hdc: HDC, dirty: RECT) {
                 );
             });
         }
-        paint_edit_caret(hwnd, hdc, client);
+        paint_edit_caret(hwnd, hdc, client, render_dpi);
         return;
     }
     let mut text = vec![0u16; len as usize + 1];
     let n = GetWindowTextW(hwnd, text.as_mut_ptr(), len + 1) as usize;
     if n == 0 {
-        paint_edit_caret(hwnd, hdc, client);
+        paint_edit_caret(hwnd, hdc, client, render_dpi);
         return;
     }
     text.truncate(n + 1);
@@ -6247,9 +6696,12 @@ unsafe fn paint_edit_alpha(hwnd: HWND, hdc: HDC, dirty: RECT) {
     s2 = s2.min(n);
 
     // EM_POSFROMCHAR(index=0)：返回第 0 个字符在客户区的坐标（横向滚动时为负）。
+    // 原生 EDIT 按实际 DPI 的字体计算坐标，这里映射到超采样画布坐标。
     let pos0 = SendMessageW(hwnd, 0x00D6, 0, 0) as u32;
-    let x0 = (pos0 & 0xffff) as u16 as i16 as i32;
-    let y0 = ((pos0 >> 16) & 0xffff) as u16 as i16 as i32;
+    let x0_raw = (pos0 & 0xffff) as u16 as i16 as i32;
+    let y0_raw = ((pos0 >> 16) & 0xffff) as u16 as i16 as i32;
+    let x0 = scale_coord(x0_raw, actual_w, client.right - client.left);
+    let y0 = scale_coord(y0_raw, actual_h, client.bottom - client.top);
 
     let old_font = SelectObject(hdc, FONT_SEARCH as HGDIOBJ);
     let mut total: SIZE = zeroed();
@@ -6279,8 +6731,8 @@ unsafe fn paint_edit_alpha(hwnd: HWND, hdc: HDC, dirty: RECT) {
     let r = RECT {
         left: x0,
         top: y0,
-        right: x0 + total.cx + 8,
-        bottom: (y0 + line_h + 4).max(client.bottom),
+        right: x0 + total.cx + px(render_dpi, 8.0),
+        bottom: (y0 + line_h + px(render_dpi, 4.0)).max(client.bottom),
     };
     let _ = ui_alpha_text(hdc, COLOR_TEXT, client, |mem| {
         let mut rr = r;
@@ -6295,7 +6747,7 @@ unsafe fn paint_edit_alpha(hwnd: HWND, hdc: HDC, dirty: RECT) {
             DT_TOP | DT_SINGLELINE | DT_LEFT | DT_NOPREFIX,
         );
     });
-    paint_edit_caret(hwnd, hdc, client);
+    paint_edit_caret(hwnd, hdc, client, render_dpi);
 }
 
 /// 编辑框子类过程：把回车 / 上下 / Esc 从编辑框转发为启动器语义。
@@ -6319,21 +6771,37 @@ unsafe extern "system" fn edit_proc(
         if !hdc.is_null() {
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
+            let cw = client.right - client.left;
+            let ch = client.bottom - client.top;
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let rdpi = render_dpi_for(dpi);
+            let rw = render_dim(cw, dpi, rdpi);
+            let rh = render_dim(ch, dpi, rdpi);
+            let dirty = if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
+                ps.rcPaint
+            } else {
+                client
+            };
             let edit_frame = ptr::addr_of_mut!(FRAME_EDIT);
-            if let Some((frame_scope, frame_dc)) =
-                FrameScope::enter(edit_frame, hdc, client.right - client.left, client.bottom - client.top)
-            {
-                FillRect(frame_dc, &client, GetStockObject(4) as HBRUSH);
+            if let Some((frame_scope, frame_dc)) = if cw > 0 && ch > 0 {
+                FrameScope::enter(edit_frame, hdc, rw, rh)
+            } else {
+                None
+            } {
+                let client_r = RECT { left: 0, top: 0, right: rw, bottom: rh };
+                FillRect(frame_dc, &client_r, GetStockObject(4) as HBRUSH);
                 {
+                    let _font_scope = PaintFontScope::enter();
                     let _alpha_paint = AlphaPaintScope::enter(true);
-                    paint_edit_alpha(hwnd, frame_dc, client);
+                    let dirty_r = scale_rect_to(dirty, cw, ch, rw, rh);
+                    paint_edit_alpha(hwnd, frame_dc, dirty_r, client_r, cw, ch, rdpi);
                 }
-                frame_commit(edit_frame, hdc, &ps.rcPaint);
+                frame_commit_scaled_ex(edit_frame, hdc, &dirty, cw, ch, true, false);
                 drop(frame_scope);
             } else {
                 // 离屏面分配失败时退回旧路径，保证输入框仍可见。
                 let _alpha_paint = AlphaPaintScope::enter(true);
-                paint_edit_alpha(hwnd, hdc, ps.rcPaint);
+                paint_edit_alpha(hwnd, hdc, ps.rcPaint, client, cw, ch, dpi);
             }
             EndPaint(hwnd, &ps);
         }
@@ -6526,9 +6994,12 @@ unsafe extern "system" fn placeholder_proc(
             SelectClipRgn(hdc, ptr::null_mut());
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
-            let prev = SelectObject(hdc, FONT_SEARCH as HGDIOBJ);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, COLOR_TEXT3);
+            let cw = rc.right;
+            let ch = rc.bottom;
+            let dpi = if !app.is_null() { (*app).dpi.max(96) } else { GetDpiForWindow(hwnd).max(96) };
+            let rdpi = render_dpi_for(dpi);
+            let rw = render_dim(cw, dpi, rdpi);
+            let rh = render_dim(ch, dpi, rdpi);
             let txt = wide(if files_mode {
                 "搜索本地文件…（Tab 切回应用/网址）"
             } else {
@@ -6536,8 +7007,38 @@ unsafe extern "system" fn placeholder_proc(
             });
             // 原生单行 EDIT 的文字行盒贴控件顶边排布（并非在 44px 高度里垂直居中）。
             // 占位层必须同样顶对齐，否则占位文字会比光标/实际输入文字低约 9px。
-            let alpha_mode = MAIN_ALPHA_GLASS.load(Ordering::SeqCst);
             let flags = DT_TOP | DT_SINGLELINE | DT_LEFT | DT_NOPREFIX;
+            let ph_frame = ptr::addr_of_mut!(FRAME_PLACEHOLDER);
+            if cw > 0 && ch > 0 {
+                if let Some((frame_scope, frame_dc)) = FrameScope::enter(ph_frame, hdc, rw, rh) {
+                    let rrc = RECT { left: 0, top: 0, right: rw, bottom: rh };
+                    FillRect(frame_dc, &rrc, GetStockObject(4) as HBRUSH); // ARGB 0 透明底
+                    {
+                        let _font_scope = PaintFontScope::enter();
+                        // 超采样灰度文字掩码 → 预乘 alpha，再降采样并用 AlphaBlend 叠到下层编辑框上。
+                        let _ = ui_alpha_text(frame_dc, COLOR_TEXT3, rrc, |mem| {
+                            SelectObject(mem, FONT_SEARCH as HGDIOBJ);
+                            SetBkMode(mem, TRANSPARENT as i32);
+                            SetTextColor(mem, 0x00FFFFFF);
+                            let mut rr = rrc;
+                            DrawTextW(mem, txt.as_ptr(), -1, &mut rr, flags);
+                        });
+                    }
+                    let dirty = if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
+                        ps.rcPaint
+                    } else {
+                        rc
+                    };
+                    frame_commit_scaled_ex(ph_frame, hdc, &dirty, cw, ch, true, true);
+                    drop(frame_scope);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+            }
+            let prev = SelectObject(hdc, FONT_SEARCH as HGDIOBJ);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, COLOR_TEXT3);
+            let alpha_mode = MAIN_ALPHA_GLASS.load(Ordering::SeqCst);
             if alpha_mode {
                 let _alpha_paint = AlphaPaintScope::enter(true);
                 // 逐像素 alpha 玻璃模式：占位文字不能直接 GDI 写透明表面，走灰度掩码→alpha 合成。
@@ -8698,7 +9199,7 @@ unsafe fn st_draw_status_card(
     );
 }
 
-unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u32) {
+unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u32, scroll: i32) {
     let client = st_rc(0, 0, sw, sh);
     FillRect(hdc, &client, BRUSH_BG as HBRUSH);
     // 侧栏
@@ -8929,7 +9430,7 @@ unsafe fn st_draw_chrome(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u3
         let view_h = (vb - vt).max(1);
         let thumb_h = ((track_h as f32 * view_h as f32) / (view_h as f32 + max as f32)).max(px(dpi, 34.0) as f32) as i32;
         let thumb_h = thumb_h.min(track_h);
-        let off = ((track_h - thumb_h) as f32 * (st.scroll as f32 / max as f32)).round() as i32;
+        let off = ((track_h - thumb_h) as f32 * (scroll as f32 / max as f32)).round() as i32;
         let thumb = st_rc(track.left, track.top + off, track.right, track.top + off + thumb_h);
         ui_fill_round(hdc, thumb, px(dpi, 3.0), BRUSH_SEG_ACTIVE);
     }
@@ -9604,11 +10105,11 @@ unsafe fn st_draw_page_update(hdc: HDC, st: &SettingsState, sw: i32, dpi: u32) {
     );
 }
 
-unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u32) {
+unsafe fn st_draw_current_page(hdc: HDC, st: &SettingsState, sw: i32, sh: i32, dpi: u32, scroll: i32) {
     let saved = SaveDC(hdc);
     let (vt, vb) = st_content_viewport(sh, dpi);
     IntersectClipRect(hdc, px(dpi, ST_SIDEBAR_W), vt, sw, vb);
-    SetViewportOrgEx(hdc, 0, -st.scroll, ptr::null_mut());
+    SetViewportOrgEx(hdc, 0, -scroll, ptr::null_mut());
     match st.page {
         0 => st_draw_page_general(hdc, st, sw, dpi),
         1 => st_draw_page_urls(hdc, st, sw, dpi),
@@ -10183,6 +10684,7 @@ unsafe extern "system" fn settings_wnd_proc_inner(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(st));
             }
+            frame_surface_release(&mut *ptr::addr_of_mut!(FRAME_SETTINGS));
             0
         }
         WM_NCHITTEST => {
@@ -10412,8 +10914,30 @@ unsafe extern "system" fn settings_wnd_proc_inner(
             let sw = rc.right;
             let sh = rc.bottom;
             let dpi = (*st).dpi;
-            st_draw_chrome(hdc, &*st, sw, sh, dpi);
-            st_draw_current_page(hdc, &*st, sw, sh, dpi);
+            let rdpi = render_dpi_for(dpi);
+            let rw = render_dim(sw, dpi, rdpi);
+            let rh = render_dim(sh, dpi, rdpi);
+            let settings_frame = ptr::addr_of_mut!(FRAME_SETTINGS);
+            if let Some((frame_scope, frame_dc)) =
+                FrameScope::enter(settings_frame, hdc, rw, rh)
+            {
+                let scroll = scale_coord((*st).scroll, dpi as i32, rdpi as i32);
+                {
+                    let _font_scope = PaintFontScope::enter();
+                    st_draw_chrome(frame_dc, &*st, rw, rh, rdpi, scroll);
+                    st_draw_current_page(frame_dc, &*st, rw, rh, rdpi, scroll);
+                }
+                let dirty = if ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top {
+                    ps.rcPaint
+                } else {
+                    rc
+                };
+                frame_commit_scaled(settings_frame, hdc, &dirty, sw, sh, false);
+                drop(frame_scope);
+            } else {
+                st_draw_chrome(hdc, &*st, sw, sh, dpi, (*st).scroll);
+                st_draw_current_page(hdc, &*st, sw, sh, dpi, (*st).scroll);
+            }
             EndPaint(hwnd, &ps);
             0
         }
@@ -10534,10 +11058,9 @@ fn blend_function_alpha() -> BLENDFUNCTION {
     }
 }
 
-/// 32 位 DIB 逐像素处理：把 GDI ClearType 白色文字掩码转成预乘 alpha 位图。
-/// ClearType 每个像素有 R/G/B 三个子像素覆盖率，无法用单一 alpha 精确表示；
-/// 这里令 alpha = 三个分量的最大值，颜色按各子像素覆盖率预乘（RGB <= alpha）。
-/// 在深色亚克力背景上合成结果与普通不透明窗口里的 ClearType 基本一致，保留次像素抗锯齿的自然过渡。
+/// 32 位 DIB 逐像素处理：把 GDI 灰度文字掩码转成预乘 alpha 位图。
+/// 在超采样画布上逐像素取覆盖率，令 alpha = 掩码值，颜色按覆盖率预乘（RGB <= alpha）；
+/// 缩回真实窗口像素后由面积平均得到更平滑的灰度文字，透明窗上可直接 source-over 合成。
 unsafe fn ui_alpha_text<F: FnOnce(HDC)>(
     hdc: HDC,
     color: u32,
@@ -12339,25 +12862,24 @@ unsafe extern "system" fn wnd_proc_inner(
             } else {
                 BRUSH_BG as HBRUSH
             };
-            // 整帧先在离屏面画完，再对窗口表面只做一次 BitBlt：
+            // 整帧先在超采样离屏面画完，再按面积平均缩回窗口像素并一次性提交：
             // 避免“先清空、再逐层 EndBufferedPaint 提交”把中间态暴露给 DWM 产生闪烁。
+            let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
+            let rdpi = render_dpi_for(dpi);
+            let rw = render_dim(cw, dpi, rdpi);
+            let rh = render_dim(ch, dpi, rdpi);
             let main_frame = ptr::addr_of_mut!(FRAME_MAIN);
-            if let Some((frame_scope, frame_dc)) =
-                FrameScope::enter(main_frame, hdc, rc.right - rc.left, rc.bottom - rc.top)
-            {
-                FillRect(frame_dc, &rc, clear_brush);
+            if let Some((frame_scope, frame_dc)) = FrameScope::enter(main_frame, hdc, rw, rh) {
+                let rrc = RECT { left: 0, top: 0, right: rw, bottom: rh };
+                FillRect(frame_dc, &rrc, clear_brush);
                 {
+                    let _font_scope = PaintFontScope::enter();
                     let _alpha_paint = AlphaPaintScope::enter(alpha_mode);
-                    paint_main_client(
-                        frame_dc,
-                        &*app,
-                        rc.right - rc.left,
-                        rc.bottom - rc.top,
-                        dpi,
-                        &dirty,
-                    );
+                    let rdirty = scale_rect_to(dirty, cw, ch, rw, rh);
+                    paint_main_client(frame_dc, &*app, rw, rh, rdpi, &rdirty);
                 }
-                frame_commit(main_frame, hdc, &dirty);
+                frame_commit_scaled(main_frame, hdc, &dirty, cw, ch, alpha_mode);
                 drop(frame_scope);
             } else {
                 FillRect(hdc, &dirty, clear_brush);
@@ -13833,5 +14355,25 @@ mod tests {
         tracker.clear_failure("github.com");
         assert!(tracker.begin("github.com"));
     }
-}
 
+    #[test]
+    fn supersample_helpers_keep_logical_geometry() {
+        // 96dpi 100% 缩放下至少 2x 画布；144dpi 下仍按 192dpi 逻辑画布生成。
+        assert_eq!(render_dpi_for(96), 192);
+        assert_eq!(render_dpi_for(144), 192);
+        assert_eq!(render_dpi_for(240), 240);
+        assert_eq!(render_dim(960, 96, 192), 1920);
+        assert_eq!(render_dim(900, 144, 192), 1200);
+        // 200% 及以上不再超采样，尺寸保持不变。
+        assert_eq!(render_dim(1920, 192, 192), 1920);
+        let r = scale_rect_to(
+            RECT { left: 10, top: 20, right: 30, bottom: 40 },
+            960,
+            660,
+            1920,
+            1320,
+        );
+        assert_eq!((r.left, r.top, r.right, r.bottom), (20, 40, 60, 80));
+        assert_eq!(scale_coord(32, 96, 192), 64);
+    }
+}
